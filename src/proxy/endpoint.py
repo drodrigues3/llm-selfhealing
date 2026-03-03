@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from proxy.circuit_breaker import CircuitBreakerManager, CircuitState
 from proxy.concurrency import (
@@ -21,7 +23,13 @@ from proxy.concurrency import (
 )
 from proxy.injection_detector import InjectionDetector
 from proxy.latency_detector import LatencyDetector
-from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
+from proxy.mock_provider import (
+    MockProviderError,
+    MockResponse,
+    MockStreamChunk,
+    mock_acompletion,
+    mock_acompletion_stream,
+)
 from proxy.outage_detector import OutageDetector
 from proxy.rate_limit_detector import RateLimitDetector
 from proxy.toxic_detector import ToxicOutputDetector
@@ -92,6 +100,498 @@ async def _call_litellm(
             result: dict[str, Any] = resp.model_dump()
             return result
         return dict(resp)
+
+
+async def _call_litellm_stream(
+    model: str,
+    messages: list[dict[str, Any]],
+    use_mock: bool,
+    **kwargs: Any,
+) -> AsyncIterator[dict[str, Any]]:
+    """Call LiteLLM or mock provider in streaming mode and yield chunk dicts."""
+    if use_mock:
+        async for chunk in mock_acompletion_stream(model=model, messages=messages, **kwargs):
+            yield {
+                "id": chunk.id,
+                "object": chunk.object,
+                "created": chunk.created,
+                "model": chunk.model,
+                "choices": chunk.choices,
+            }
+    else:
+        import litellm
+
+        resp = await litellm.acompletion(
+            model=model, messages=messages, stream=True, **kwargs,
+        )
+        async for chunk in resp:
+            if hasattr(chunk, "model_dump"):
+                yield chunk.model_dump()
+            else:
+                yield dict(chunk)
+
+
+def _chunk_to_sse(chunk_dict: dict[str, Any]) -> str:
+    """Encode a chunk dict as an SSE data line."""
+    return f"data: {json.dumps(chunk_dict)}\n\n"
+
+
+async def _stream_response(
+    model: str,
+    messages: list[dict[str, Any]],
+    use_mock: bool,
+    extra_params: dict[str, Any],
+    provider: str,
+    served_by: str,
+    request_id: str,
+    incident_id: str | None,
+    all_incident_ids: list[str],
+    latency_detector: LatencyDetector,
+    outage_detector: OutageDetector,
+    rate_limit_detector: RateLimitDetector,
+    circuit_breaker: CircuitBreakerManager,
+    toxic_detector: ToxicOutputDetector,
+    traffic_tracker: TrafficTracker,
+    is_probe: bool,
+    settings: Any,
+) -> AsyncIterator[str]:
+    """Generate SSE events from an upstream streaming response.
+
+    Emits X-Served-By and X-Incident-ID as SSE comment lines AFTER the first
+    data chunk. Measures TTFT for latency detection. Buffers content for toxic
+    scanning after stream completes. On mid-stream failure, emits terminal
+    error SSE event and creates OUTAGE incident (no fallback).
+    """
+    start_time = time.monotonic()
+    first_chunk_sent = False
+    buffered_content: list[str] = []
+    buffered_bytes = 0
+    truncated = False
+    buffer_max = settings.TOXIC_BUFFER_MAX_BYTES
+
+    try:
+        async for chunk_dict in _call_litellm_stream(
+            model=model, messages=messages, use_mock=use_mock, **extra_params,
+        ):
+            # Yield the data line
+            yield _chunk_to_sse(chunk_dict)
+
+            # After first data chunk, emit metadata as SSE comments
+            if not first_chunk_sent:
+                first_chunk_sent = True
+                ttft_ms = (time.monotonic() - start_time) * 1000
+
+                yield f": X-Served-By: {served_by}\n"
+                if incident_id:
+                    yield f": X-Incident-ID: {incident_id}\n"
+                yield "\n"
+
+                # Record TTFT for latency detection (streaming uses TTFT)
+                spike_id = latency_detector.record_latency(provider, model, ttft_ms)
+                if spike_id:
+                    incident_id = spike_id
+                    all_incident_ids.append(spike_id)
+
+                correlated = latency_detector.should_open_circuit(provider, model)
+                if correlated:
+                    circuit_breaker.open_circuit(provider, model, correlated_ids=correlated)
+
+            # Buffer content for toxic scanning
+            choices = chunk_dict.get("choices", [])
+            for choice in choices:
+                delta = choice.get("delta", {})
+                content = delta.get("content")
+                if content and isinstance(content, str):
+                    if not truncated:
+                        content_bytes_len = len(content.encode("utf-8"))
+                        if buffered_bytes + content_bytes_len > buffer_max:
+                            truncated = True
+                        else:
+                            buffered_content.append(content)
+                            buffered_bytes += content_bytes_len
+
+        # Stream completed successfully
+        outage_detector.record_success(provider, model)
+        if is_probe:
+            circuit_breaker.report_probe_success(provider, model)
+
+        traffic_tracker.record_request(provider, model)
+
+    except (MockProviderError, asyncio.TimeoutError, Exception) as exc:
+        # Mid-stream failure: emit terminal SSE error event
+        elapsed_ms = (time.monotonic() - start_time) * 1000
+
+        outage_id = outage_detector.record_outage(
+            provider=provider,
+            model=model,
+            http_status="STREAM_ERROR" if not isinstance(exc, MockProviderError) else exc.status_code if isinstance(exc, MockProviderError) else "STREAM_ERROR",
+            error_message=str(exc),
+        )
+        all_incident_ids.append(outage_id)
+
+        correlated = outage_detector.should_open_circuit(provider, model)
+        if correlated:
+            circuit_breaker.open_circuit(provider, model, correlated_ids=correlated)
+
+        if is_probe:
+            circuit_breaker.report_probe_failure(provider, model, correlated_ids=[outage_id])
+
+        error_event = {
+            "error": "stream_interrupted",
+            "incident_id": outage_id,
+        }
+        yield f"data: {json.dumps(error_event)}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+
+    # Emit final [DONE]
+    yield "data: [DONE]\n\n"
+
+    # Post-stream toxic output detection
+    if buffered_content:
+        full_content = "".join(buffered_content)
+        fake_response: dict[str, Any] = {
+            "choices": [{
+                "message": {"role": "assistant", "content": full_content},
+            }],
+        }
+        toxic_ids = toxic_detector.scan_response(fake_response, provider, model)
+        if toxic_ids:
+            all_incident_ids.extend(toxic_ids)
+            # Emit toxic incident as SSE comment (chunks already flushed)
+            for tid in toxic_ids:
+                yield f": X-Incident-ID: {tid}\n"
+            yield "\n"
+
+        if truncated:
+            logger.info(
+                "Toxic scan truncated — scanned_bytes=%d buffer_max=%d request_id=%s",
+                buffered_bytes, buffer_max, request_id,
+            )
+
+
+async def _prebuffer_stream_response(
+    model: str,
+    messages: list[dict[str, Any]],
+    use_mock: bool,
+    extra_params: dict[str, Any],
+    provider: str,
+    served_by: str,
+    request_id: str,
+    incident_id: str | None,
+    all_incident_ids: list[str],
+    latency_detector: LatencyDetector,
+    outage_detector: OutageDetector,
+    rate_limit_detector: RateLimitDetector,
+    circuit_breaker: CircuitBreakerManager,
+    toxic_detector: ToxicOutputDetector,
+    traffic_tracker: TrafficTracker,
+    is_probe: bool,
+    settings: Any,
+) -> tuple[AsyncIterator[str] | None, JSONResponse | None]:
+    """Buffer entire stream server-side before forwarding.
+
+    Enables BLOCK_ON_TOXIC for streaming. Returns either:
+    - (generator, None) to stream the buffered response
+    - (None, JSONResponse) to block with HTTP 451
+    """
+    start_time = time.monotonic()
+    chunks: list[dict[str, Any]] = []
+    buffered_content: list[str] = []
+    buffered_bytes = 0
+    prebuffer_truncated = False
+    prebuffer_max = settings.PREBUFFER_MAX_BYTES
+    first_chunk_time: float | None = None
+
+    try:
+        async for chunk_dict in _call_litellm_stream(
+            model=model, messages=messages, use_mock=use_mock, **extra_params,
+        ):
+            if first_chunk_time is None:
+                first_chunk_time = time.monotonic()
+
+            chunks.append(chunk_dict)
+
+            # Buffer content
+            for choice in chunk_dict.get("choices", []):
+                delta = choice.get("delta", {})
+                content = delta.get("content")
+                if content and isinstance(content, str):
+                    if not prebuffer_truncated:
+                        clen = len(content.encode("utf-8"))
+                        if buffered_bytes + clen > prebuffer_max:
+                            prebuffer_truncated = True
+                        else:
+                            buffered_content.append(content)
+                            buffered_bytes += clen
+
+        # Success
+        outage_detector.record_success(provider, model)
+        if is_probe:
+            circuit_breaker.report_probe_success(provider, model)
+
+    except (MockProviderError, asyncio.TimeoutError, Exception) as exc:
+        # Pre-buffer failure — can still do fallback since nothing was sent yet
+        if is_probe:
+            outage_id = outage_detector.record_outage(
+                provider=provider, model=model,
+                http_status=exc.status_code if isinstance(exc, MockProviderError) else "STREAM_ERROR",
+                error_message=str(exc),
+            )
+            circuit_breaker.report_probe_failure(provider, model, correlated_ids=[outage_id])
+        raise
+
+    # Record TTFT
+    if first_chunk_time is not None:
+        ttft_ms = (first_chunk_time - start_time) * 1000
+        spike_id = latency_detector.record_latency(provider, model, ttft_ms)
+        if spike_id:
+            incident_id = spike_id
+            all_incident_ids.append(spike_id)
+        correlated = latency_detector.should_open_circuit(provider, model)
+        if correlated:
+            circuit_breaker.open_circuit(provider, model, correlated_ids=correlated)
+
+    traffic_tracker.record_request(provider, model)
+
+    # Toxic scan on buffered content
+    if buffered_content:
+        full_content = "".join(buffered_content)
+        fake_response: dict[str, Any] = {
+            "choices": [{
+                "message": {"role": "assistant", "content": full_content},
+            }],
+        }
+        toxic_ids = toxic_detector.scan_response(fake_response, provider, model)
+        if toxic_ids:
+            all_incident_ids.extend(toxic_ids)
+            if settings.BLOCK_ON_TOXIC:
+                return None, JSONResponse(
+                    status_code=451,
+                    content={
+                        "error": "toxic_output_detected",
+                        "incident_ids": toxic_ids,
+                    },
+                    headers={
+                        "X-Request-ID": request_id,
+                        "X-Incident-ID": toxic_ids[0],
+                    },
+                )
+
+    # Build the SSE generator from buffered chunks
+    async def _replay() -> AsyncIterator[str]:
+        first_sent = False
+        for chunk_dict in chunks:
+            yield _chunk_to_sse(chunk_dict)
+            if not first_sent:
+                first_sent = True
+                yield f": X-Served-By: {served_by}\n"
+                if incident_id:
+                    yield f": X-Incident-ID: {incident_id}\n"
+                yield "\n"
+        yield "data: [DONE]\n\n"
+
+    return _replay(), None
+
+
+async def _handle_stream_request(request: Request) -> Response:
+    """Handle a streaming (stream: true) chat completion request."""
+    from proxy.config import Settings
+
+    settings: Settings = request.app.state.settings
+    request_id = _resolve_request_id(request)
+
+    body: dict[str, Any] = await request.json()
+    model = body.get("model") or settings.PRIMARY_MODEL
+    messages: list[dict[str, Any]] = body.get("messages", [])
+
+    extra_params: dict[str, Any] = {}
+    for key in ("temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"):
+        if key in body:
+            extra_params[key] = body[key]
+
+    provider = _extract_provider(model)
+    served_by = f"primary:{model}"
+    incident_id: str | None = None
+    all_incident_ids: list[str] = []
+
+    # --- Prompt injection detection (before stream opens) ---
+    injection_detector: InjectionDetector = request.app.state.injection_detector
+    injection_ids = injection_detector.scan_messages(messages, provider, model)
+    if injection_ids:
+        all_incident_ids.extend(injection_ids)
+        if settings.BLOCK_ON_INJECTION:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "prompt_injection_detected",
+                    "incident_ids": injection_ids,
+                },
+                headers={
+                    "X-Request-ID": request_id,
+                    "X-Incident-ID": injection_ids[0],
+                },
+            )
+
+    latency_detector: LatencyDetector = request.app.state.latency_detector
+    outage_detector: OutageDetector = request.app.state.outage_detector
+    rate_limit_detector: RateLimitDetector = request.app.state.rate_limit_detector
+    circuit_breaker: CircuitBreakerManager = request.app.state.circuit_breaker
+    toxic_detector: ToxicOutputDetector = request.app.state.toxic_detector
+    traffic_tracker: TrafficTracker = request.app.state.traffic_tracker
+
+    breaker_state = circuit_breaker.get_state(provider, model)
+    need_fallback = False
+    is_probe = False
+
+    if breaker_state == CircuitState.OPEN:
+        need_fallback = True
+    elif breaker_state == CircuitState.HALF_OPEN:
+        is_probe = await circuit_breaker.try_acquire_probe(provider, model)
+        if not is_probe:
+            need_fallback = True
+
+    # Common kwargs for stream functions
+    stream_kwargs: dict[str, Any] = {
+        "messages": messages,
+        "use_mock": settings.USE_MOCK_PROVIDER,
+        "extra_params": extra_params,
+        "latency_detector": latency_detector,
+        "outage_detector": outage_detector,
+        "rate_limit_detector": rate_limit_detector,
+        "circuit_breaker": circuit_breaker,
+        "toxic_detector": toxic_detector,
+        "traffic_tracker": traffic_tracker,
+        "settings": settings,
+    }
+
+    if not need_fallback:
+        # Try primary model (CLOSED or HALF_OPEN probe)
+        try:
+            return await _start_stream(
+                model=model,
+                provider=provider,
+                served_by=served_by,
+                request_id=request_id,
+                incident_id=incident_id,
+                all_incident_ids=all_incident_ids,
+                is_probe=is_probe,
+                **stream_kwargs,
+            )
+        except (MockProviderError, asyncio.TimeoutError, Exception):
+            if is_probe:
+                # Probe failed — handled inside _prebuffer_stream_response
+                pass
+            need_fallback = True
+
+    # --- Fallback path for streaming ---
+    fallback_throttle: FallbackThrottle = request.app.state.fallback_throttle
+    if not fallback_throttle.try_acquire():
+        return JSONResponse(
+            status_code=503,
+            content={"error": "fallback_throttled"},
+            headers={"X-Request-ID": request_id, "X-Fallback-Throttled": "true"},
+        )
+
+    try:
+        for fb_model in settings.FALLBACK_MODELS:
+            fb_provider = _extract_provider(fb_model)
+            fb_state = circuit_breaker.get_state(fb_provider, fb_model)
+
+            if fb_state == CircuitState.OPEN:
+                continue
+
+            fb_is_probe = False
+            if fb_state == CircuitState.HALF_OPEN:
+                fb_is_probe = await circuit_breaker.try_acquire_probe(fb_provider, fb_model)
+                if not fb_is_probe:
+                    continue
+
+            try:
+                return await _start_stream(
+                    model=fb_model,
+                    provider=fb_provider,
+                    served_by=f"fallback:{fb_model}",
+                    request_id=request_id,
+                    incident_id=incident_id,
+                    all_incident_ids=all_incident_ids,
+                    is_probe=fb_is_probe,
+                    **stream_kwargs,
+                )
+            except (MockProviderError, asyncio.TimeoutError, Exception):
+                continue
+    finally:
+        fallback_throttle.release()
+
+    # All fallbacks exhausted
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": "all_providers_failed",
+            "incident_ids": all_incident_ids,
+            "attempted_models": [model] + settings.FALLBACK_MODELS,
+        },
+        headers={"X-Request-ID": request_id},
+    )
+
+
+async def _start_stream(
+    model: str,
+    provider: str,
+    served_by: str,
+    request_id: str,
+    incident_id: str | None,
+    all_incident_ids: list[str],
+    is_probe: bool,
+    messages: list[dict[str, Any]],
+    use_mock: bool,
+    extra_params: dict[str, Any],
+    latency_detector: LatencyDetector,
+    outage_detector: OutageDetector,
+    rate_limit_detector: RateLimitDetector,
+    circuit_breaker: CircuitBreakerManager,
+    toxic_detector: ToxicOutputDetector,
+    traffic_tracker: TrafficTracker,
+    settings: Any,
+) -> Response:
+    """Start a streaming response, using prebuffer or detection mode."""
+    common = {
+        "model": model,
+        "messages": messages,
+        "use_mock": use_mock,
+        "extra_params": extra_params,
+        "provider": provider,
+        "served_by": served_by,
+        "request_id": request_id,
+        "incident_id": incident_id,
+        "all_incident_ids": all_incident_ids,
+        "latency_detector": latency_detector,
+        "outage_detector": outage_detector,
+        "rate_limit_detector": rate_limit_detector,
+        "circuit_breaker": circuit_breaker,
+        "toxic_detector": toxic_detector,
+        "traffic_tracker": traffic_tracker,
+        "is_probe": is_probe,
+        "settings": settings,
+    }
+
+    if settings.STREAMING_TOXIC_MODE == "prebuffer":
+        gen, block_response = await _prebuffer_stream_response(**common)
+        if block_response is not None:
+            return block_response
+        assert gen is not None
+        return StreamingResponse(
+            gen,
+            media_type="text/event-stream",
+            headers={"X-Request-ID": request_id, "Cache-Control": "no-cache"},
+        )
+    else:
+        # Detection mode: stream chunks in real time
+        return StreamingResponse(
+            _stream_response(**common),
+            media_type="text/event-stream",
+            headers={"X-Request-ID": request_id, "Cache-Control": "no-cache"},
+        )
 
 
 async def _attempt_model(
@@ -345,6 +845,11 @@ async def _handle_request(request: Request) -> Response:
             extra_params[key] = body[key]
 
     is_stream = body.get("stream", False)
+
+    # --- Route streaming requests to the dedicated streaming handler ---
+    if is_stream:
+        return await _handle_stream_request(request)
+
     provider = _extract_provider(model)
     served_by = f"primary:{model}"
     incident_id: str | None = None

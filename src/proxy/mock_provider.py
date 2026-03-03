@@ -11,6 +11,7 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
+from collections.abc import AsyncIterator
 from typing import Any
 
 
@@ -94,6 +95,23 @@ class MockResponse:
             self.created = int(time.time())
 
 
+@dataclass
+class MockStreamChunk:
+    """A single SSE chunk from a streaming response."""
+
+    id: str = ""
+    object: str = "chat.completion.chunk"
+    created: int = 0
+    model: str = ""
+    choices: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.id:
+            self.id = f"chatcmpl-mock-{uuid.uuid4().hex[:12]}"
+        if not self.created:
+            self.created = int(time.time())
+
+
 async def mock_acompletion(
     model: str,
     messages: list[dict[str, Any]],
@@ -115,4 +133,50 @@ async def mock_acompletion(
                 message={"role": "assistant", "content": cfg.response_content},
             ),
         ],
+    )
+
+
+async def mock_acompletion_stream(
+    model: str,
+    messages: list[dict[str, Any]],
+    **kwargs: Any,
+) -> "AsyncIterator[MockStreamChunk]":
+    """Streaming version of mock_acompletion — yields chunks."""
+    cfg = get_mock_config()
+
+    if cfg.delay_ms > 0:
+        await asyncio.sleep(cfg.delay_ms / 1000.0)
+
+    if cfg.error_code is not None:
+        raise MockProviderError(cfg.error_code, cfg.error_message, cfg.response_headers)
+
+    chunk_id = f"chatcmpl-mock-{uuid.uuid4().hex[:12]}"
+    created = int(time.time())
+    content = cfg.response_content
+
+    # Split content into word-based chunks for realistic streaming
+    words = content.split(" ") if content else [""]
+    for i, word in enumerate(words):
+        token = word if i == 0 else f" {word}"
+        yield MockStreamChunk(
+            id=chunk_id,
+            created=created,
+            model=model,
+            choices=[{
+                "index": 0,
+                "delta": {"role": "assistant", "content": token} if i == 0 else {"content": token},
+                "finish_reason": None,
+            }],
+        )
+
+    # Final chunk with finish_reason
+    yield MockStreamChunk(
+        id=chunk_id,
+        created=created,
+        model=model,
+        choices=[{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop",
+        }],
     )

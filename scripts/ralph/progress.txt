@@ -29,6 +29,12 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - ConcurrencyLimiter lives at app.state.concurrency_limiter; acquire()/release() bracket request handling in chat_completions()
 - chat_completions() is the concurrency gate wrapper; _handle_request() contains the core request logic
 - FallbackThrottle lives at app.state.fallback_throttle; try_acquire()/release() bracket fallback calls in _handle_request()
+- TrafficTracker lives at app.state.traffic_tracker; call record_request() after each successful response in endpoint.py
+- Health endpoint logic lives in src/proxy/health_endpoint.py; status computation is in _compute_status()
+- Streaming requests route via `_handle_stream_request`; `_handle_request` delegates early when `stream: true`
+- `_stream_response()` is detection mode (real-time SSE); `_prebuffer_stream_response()` is prebuffer mode
+- `_start_stream()` dispatches between prebuffer and detection mode based on STREAMING_TOXIC_MODE
+- TTFT measured for streaming latency detection; X-Served-By/X-Incident-ID emitted as SSE comments after first chunk
 ---
 
 ## 2026-03-03 - US-001
@@ -236,4 +242,32 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - BYPASS_MODE check is placed before concurrency limiter.acquire() to avoid consuming a semaphore slot for rejected requests
   - /v1/health is a minimal stub for now — US-014 will expand it with full circuit breaker status and traffic share logic
   - The TimeoutError from asyncio.wait_for is caught in the outer chat_completions, not in _handle_request
+---
+
+## 2026-03-03 - US-014
+- Implemented full health and circuit breaker status endpoint at GET /v1/health
+- Created TrafficTracker in src/proxy/traffic_tracker.py with fixed 60-second time buckets over rolling 5-minute window
+- Created health_endpoint.py with status logic: healthy/degraded/unhealthy based on traffic share of OPEN breakers
+- Response includes per-(provider, model) objects with circuit_state, traffic_share_pct, current_open_duration_s, backoff_multiplier, incident_count_5m
+- Minimum traffic threshold: returns 'healthy' with data_quality: 'insufficient_samples' when below HEALTH_MIN_REQUESTS_5M
+- Includes concurrency (primary.active/queued, fallback.active, max_concurrent), bypass_mode/url, incident_buffer stats
+- Wired TrafficTracker into endpoint.py to record requests on all success paths (probe, primary, fallback)
+- HTTP status code always 200 even when status=unhealthy
+- Files changed: src/proxy/traffic_tracker.py (new), src/proxy/health_endpoint.py (new), src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - TrafficTracker lives at app.state.traffic_tracker; call record_request() after each successful response in endpoint.py
+  - Traffic recording happens at 3 points: probe success, primary CLOSED success, fallback success
+  - Health status logic: healthy (<5% OPEN share or insufficient samples), degraded (5-50% with fallback), unhealthy (>=50% or fallback OPEN)
+  - incident_count_5m derived by scanning IncidentStore for recent incidents matching model key
+---
+
+## 2026-03-03 - US-015
+- Wired streaming SSE support by routing `stream: true` requests from `_handle_request()` to `_handle_stream_request()`
+- Streaming infrastructure was already built in previous iterations: `_stream_response()` (detection mode), `_prebuffer_stream_response()` (prebuffer mode), `_handle_stream_request()` (pre-stream fallback + circuit breaker integration), `_start_stream()` (mode dispatcher)
+- All acceptance criteria met: SSE via StreamingResponse, prompt injection before stream, toxic buffering post-stream, prebuffer mode with BLOCK_ON_TOXIC, TTFT latency measurement, X-Served-By/X-Incident-ID as SSE comments after first chunk, mid-stream failure with terminal error event, pre-stream fallback when circuit OPEN
+- Files changed: src/proxy/endpoint.py (routing), scripts/ralph/prd.json, scripts/ralph/progress.txt
+- **Learnings for future iterations:**
+  - Starlette/FastAPI caches request body after first `request.json()` call — safe to read twice
+  - Streaming handler is separate from non-streaming to avoid complexity in the main request path
+  - The streaming infrastructure was built proactively in earlier US iterations but never wired in — always check for unused code before implementing
 ---
