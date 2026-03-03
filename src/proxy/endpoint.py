@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
+from proxy.circuit_breaker import CircuitBreakerManager, CircuitState
 from proxy.latency_detector import LatencyDetector
 from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
 from proxy.outage_detector import OutageDetector
@@ -84,39 +85,32 @@ async def _call_litellm(
         return dict(resp)
 
 
-async def chat_completions(request: Request) -> Response:
-    """Handle POST /v1/chat/completions."""
-    from proxy.config import Settings
+async def _attempt_model(
+    model: str,
+    messages: list[dict[str, Any]],
+    use_mock: bool,
+    extra_params: dict[str, Any],
+    latency_detector: LatencyDetector,
+    outage_detector: OutageDetector,
+    rate_limit_detector: RateLimitDetector,
+    circuit_breaker: CircuitBreakerManager,
+    is_probe: bool = False,
+) -> tuple[dict[str, Any] | None, float, str | None, list[str]]:
+    """Attempt a request to a single model.
 
-    settings: Settings = request.app.state.settings
-    request_id = _resolve_request_id(request)
-
-    body: dict[str, Any] = await request.json()
-    model = body.get("model") or settings.PRIMARY_MODEL
-    messages: list[dict[str, Any]] = body.get("messages", [])
-    stream: bool = body.get("stream", False)
-
-    # Forward extra params (temperature, etc.)
-    extra_params: dict[str, Any] = {}
-    for key in ("temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"):
-        if key in body:
-            extra_params[key] = body[key]
-
+    Returns (result_dict | None, elapsed_ms, incident_id | None, correlated_ids_for_circuit).
+    On error, result_dict is None and the exception info is in the incident.
+    """
     provider = _extract_provider(model)
-    served_by = f"primary:{model}"
     incident_id: str | None = None
-
-    latency_detector: LatencyDetector = request.app.state.latency_detector
-    outage_detector: OutageDetector = request.app.state.outage_detector
-    rate_limit_detector: RateLimitDetector = request.app.state.rate_limit_detector
+    open_circuit_correlated: list[str] = []
 
     start_time = time.monotonic()
-
     try:
         result = await _call_litellm(
             model=model,
             messages=messages,
-            use_mock=settings.USE_MOCK_PROVIDER,
+            use_mock=use_mock,
             **extra_params,
         )
         elapsed_ms = (time.monotonic() - start_time) * 1000
@@ -132,39 +126,17 @@ async def chat_completions(request: Request) -> Response:
         # Check if circuit breaker should open (3 consecutive spikes in 60s)
         correlated = latency_detector.should_open_circuit(provider, model)
         if correlated:
-            logger.warning(
-                "3 consecutive latency spikes — circuit should open for %s (correlated: %s)",
-                model,
-                correlated,
-            )
+            circuit_breaker.open_circuit(provider, model, correlated_ids=correlated)
 
-        logger.info(
-            "Request completed — model=%s latency_ms=%.1f request_id=%s",
-            model,
-            elapsed_ms,
-            request_id,
-        )
+        # If this was a successful probe, report it
+        if is_probe:
+            circuit_breaker.report_probe_success(provider, model)
 
-        headers: dict[str, str] = {
-            "X-Request-ID": request_id,
-            "X-Served-By": served_by,
-        }
-        if incident_id:
-            headers["X-Incident-ID"] = incident_id
-
-        return JSONResponse(content=result, headers=headers)
+        return result, elapsed_ms, incident_id, []
 
     except MockProviderError as exc:
         elapsed_ms = (time.monotonic() - start_time) * 1000
-        logger.warning(
-            "Provider error — model=%s status=%d latency_ms=%.1f request_id=%s",
-            model,
-            exc.status_code,
-            elapsed_ms,
-            request_id,
-        )
 
-        # Rate limit detection for 429
         if RateLimitDetector.is_rate_limited(exc.status_code):
             retry_after: float | None = None
             retry_after_header = exc.headers.get("Retry-After", "")
@@ -180,15 +152,13 @@ async def chat_completions(request: Request) -> Response:
                 retry_after_seconds=retry_after,
             )
             incident_id = rl_incident_id
-
-            # Circuit breaker opens immediately on first 429
-            logger.warning(
-                "Rate limited — circuit should open for %s (cooldown=%.0fs, incident=%s)",
-                model,
-                cooldown,
-                rl_incident_id,
+            circuit_breaker.open_circuit(
+                provider, model,
+                correlated_ids=[rl_incident_id],
+                cooldown_override_s=cooldown,
             )
-        # Outage detection for 5xx errors
+            open_circuit_correlated = [rl_incident_id]
+
         elif OutageDetector.is_outage_status(exc.status_code):
             outage_id = outage_detector.record_outage(
                 provider=provider,
@@ -198,14 +168,153 @@ async def chat_completions(request: Request) -> Response:
             )
             incident_id = outage_id
 
-            # Check if circuit breaker should open (2 consecutive outages in 30s)
             correlated = outage_detector.should_open_circuit(provider, model)
             if correlated:
-                logger.warning(
-                    "2 consecutive outages — circuit should open for %s (correlated: %s)",
-                    model,
-                    correlated,
-                )
+                circuit_breaker.open_circuit(provider, model, correlated_ids=correlated)
+                open_circuit_correlated = correlated
+
+        # If this was a probe, report failure
+        if is_probe:
+            circuit_breaker.report_probe_failure(
+                provider, model,
+                correlated_ids=[incident_id] if incident_id else [],
+            )
+
+        raise
+
+    except asyncio.TimeoutError:
+        elapsed_ms = (time.monotonic() - start_time) * 1000
+
+        outage_id = outage_detector.record_outage(
+            provider=provider,
+            model=model,
+            http_status="TIMEOUT",
+            error_message="Connection timeout",
+        )
+        incident_id = outage_id
+
+        correlated = outage_detector.should_open_circuit(provider, model)
+        if correlated:
+            circuit_breaker.open_circuit(provider, model, correlated_ids=correlated)
+
+        if is_probe:
+            circuit_breaker.report_probe_failure(
+                provider, model,
+                correlated_ids=[outage_id],
+            )
+
+        raise
+
+
+async def chat_completions(request: Request) -> Response:
+    """Handle POST /v1/chat/completions."""
+    from proxy.config import Settings
+
+    settings: Settings = request.app.state.settings
+    request_id = _resolve_request_id(request)
+
+    body: dict[str, Any] = await request.json()
+    model = body.get("model") or settings.PRIMARY_MODEL
+    messages: list[dict[str, Any]] = body.get("messages", [])
+
+    # Forward extra params (temperature, etc.)
+    extra_params: dict[str, Any] = {}
+    for key in ("temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"):
+        if key in body:
+            extra_params[key] = body[key]
+
+    provider = _extract_provider(model)
+    served_by = f"primary:{model}"
+    incident_id: str | None = None
+
+    latency_detector: LatencyDetector = request.app.state.latency_detector
+    outage_detector: OutageDetector = request.app.state.outage_detector
+    rate_limit_detector: RateLimitDetector = request.app.state.rate_limit_detector
+    circuit_breaker: CircuitBreakerManager = request.app.state.circuit_breaker
+
+    # Check circuit breaker state for primary model
+    breaker_state = circuit_breaker.get_state(provider, model)
+
+    if breaker_state == CircuitState.OPEN:
+        # Circuit is OPEN — skip primary entirely
+        # (Fallback routing will be implemented in US-008; for now return 503)
+        logger.warning(
+            "Circuit OPEN for %s — skipping primary request_id=%s",
+            model,
+            request_id,
+        )
+        headers = {
+            "X-Request-ID": request_id,
+            "X-Served-By": served_by,
+        }
+        return JSONResponse(
+            status_code=503,
+            content={"error": "circuit_open", "detail": f"Circuit breaker is OPEN for {model}"},
+            headers=headers,
+        )
+
+    # Check if we should probe (HALF-OPEN state)
+    is_probe = False
+    if breaker_state == CircuitState.HALF_OPEN:
+        is_probe = await circuit_breaker.try_acquire_probe(provider, model)
+        if not is_probe:
+            # Another request is already probing — route to fallback
+            # (Fallback routing in US-008; for now return 503)
+            logger.info(
+                "Circuit HALF_OPEN, probe in progress for %s — skipping request_id=%s",
+                model,
+                request_id,
+            )
+            headers = {
+                "X-Request-ID": request_id,
+                "X-Served-By": served_by,
+            }
+            return JSONResponse(
+                status_code=503,
+                content={"error": "circuit_half_open", "detail": f"Probe in progress for {model}"},
+                headers=headers,
+            )
+
+    start_time = time.monotonic()
+
+    try:
+        result, elapsed_ms, incident_id, _ = await _attempt_model(
+            model=model,
+            messages=messages,
+            use_mock=settings.USE_MOCK_PROVIDER,
+            extra_params=extra_params,
+            latency_detector=latency_detector,
+            outage_detector=outage_detector,
+            rate_limit_detector=rate_limit_detector,
+            circuit_breaker=circuit_breaker,
+            is_probe=is_probe,
+        )
+
+        logger.info(
+            "Request completed — model=%s latency_ms=%.1f request_id=%s",
+            model,
+            elapsed_ms,
+            request_id,
+        )
+
+        resp_headers = {
+            "X-Request-ID": request_id,
+            "X-Served-By": served_by,
+        }
+        if incident_id:
+            resp_headers["X-Incident-ID"] = incident_id
+
+        return JSONResponse(content=result, headers=resp_headers)
+
+    except MockProviderError as exc:
+        elapsed_ms = (time.monotonic() - start_time) * 1000
+        logger.warning(
+            "Provider error — model=%s status=%d latency_ms=%.1f request_id=%s",
+            model,
+            exc.status_code,
+            elapsed_ms,
+            request_id,
+        )
 
         headers = {
             "X-Request-ID": request_id,
@@ -229,30 +338,10 @@ async def chat_completions(request: Request) -> Response:
             request_id,
         )
 
-        # Timeout creates an OUTAGE incident
-        outage_id = outage_detector.record_outage(
-            provider=provider,
-            model=model,
-            http_status="TIMEOUT",
-            error_message=f"Connection timeout after {settings.PRIMARY_TIMEOUT_S}s",
-        )
-        incident_id = outage_id
-
-        # Check if circuit breaker should open
-        correlated = outage_detector.should_open_circuit(provider, model)
-        if correlated:
-            logger.warning(
-                "2 consecutive outages — circuit should open for %s (correlated: %s)",
-                model,
-                correlated,
-            )
-
         headers = {
             "X-Request-ID": request_id,
             "X-Served-By": served_by,
         }
-        if incident_id:
-            headers["X-Incident-ID"] = incident_id
 
         return JSONResponse(
             status_code=504,

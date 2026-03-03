@@ -7,6 +7,7 @@ import logging
 import uvicorn
 from fastapi import FastAPI, Request, Response
 
+from proxy.circuit_breaker import CircuitBreakerManager
 from proxy.config import Settings
 from proxy.endpoint import chat_completions
 from proxy.incident_store import IncidentStore, IncidentType
@@ -71,6 +72,14 @@ def create_app() -> FastAPI:
     # Rate limit detector
     rate_limit_detector = RateLimitDetector(incident_store=incident_store)
     app.state.rate_limit_detector = rate_limit_detector
+
+    # Circuit breaker manager
+    circuit_breaker = CircuitBreakerManager(
+        incident_store=incident_store,
+        initial_open_duration_s=settings.CIRCUIT_OPEN_DURATION_INITIAL_S,
+        max_open_duration_s=settings.CIRCUIT_OPEN_DURATION_MAX_S,
+    )
+    app.state.circuit_breaker = circuit_breaker
 
     @app.get("/livez")
     async def livez() -> dict[str, str]:

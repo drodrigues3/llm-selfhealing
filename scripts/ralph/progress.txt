@@ -13,6 +13,12 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - LatencyDetector lives at app.state.latency_detector; call record_latency() then should_open_circuit()
 - Detectors create incidents via IncidentStore; circuit breaker signaling is separate from detection
 - OutageDetector lives at app.state.outage_detector; call record_outage() then should_open_circuit(); call record_success() on success
+- RateLimitDetector lives at app.state.rate_limit_detector; call record_rate_limit() which returns (incident_id, cooldown_seconds)
+- MockProviderError carries headers dict for simulating Retry-After and other response headers
+- CircuitBreakerManager lives at app.state.circuit_breaker; call open_circuit() to open, get_state() to check
+- CircuitBreaker uses asyncio.Lock per breaker for probe mutex; try_acquire_probe() is non-blocking
+- Detectors now call circuit_breaker.open_circuit() directly in endpoint.py _attempt_model() — no separate "should open" check needed
+- _attempt_model() is a reusable function for calling any model with full detector integration
 ---
 
 ## 2026-03-03 - US-001
@@ -89,4 +95,38 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - record_success() must be called on successful requests to reset the consecutive outage counter
   - is_outage_status() is a static method — can be used without instance to classify status codes
   - asyncio.TimeoutError is caught separately from general exceptions for proper TIMEOUT classification
+---
+
+## 2026-03-03 - US-006
+- Implemented RateLimitDetector in src/proxy/rate_limit_detector.py
+- HTTP 429 creates RATE_LIMIT incident with severity HIGH
+- Circuit breaker opens immediately on first 429 (no consecutive threshold)
+- Retry-After header parsed from MockProviderError headers; defaults to 60s cooldown
+- Added response_headers field to MockConfig and headers param to MockProviderError for Retry-After simulation
+- Integrated into endpoint.py: 429 detected before 5xx check (elif chain)
+- Wired RateLimitDetector into app.state.rate_limit_detector in main.py
+- Files changed: src/proxy/rate_limit_detector.py (new), src/proxy/endpoint.py, src/proxy/main.py, src/proxy/mock_provider.py
+- **Learnings for future iterations:**
+  - RateLimitDetector is simpler than OutageDetector — no consecutive tracking needed, immediate circuit break
+  - MockProviderError.headers dict enables testing Retry-After and other response headers
+  - 429 handling must come before 5xx handling in the elif chain since 429 is not in _OUTAGE_STATUS_CODES
+---
+
+## 2026-03-03 - US-007
+- Implemented CircuitBreakerManager in src/proxy/circuit_breaker.py with per-(provider, model) breakers
+- Three states: CLOSED, OPEN, HALF_OPEN with proper state machine transitions
+- Exponential backoff: open_duration doubles on failed probe, capped at CIRCUIT_OPEN_DURATION_MAX_S (default 600s)
+- Probe mutex: asyncio.Lock per breaker ensures exactly one concurrent probe in HALF_OPEN
+- Every state transition (CLOSED->OPEN, OPEN->HALF_OPEN, HALF_OPEN->CLOSED, HALF_OPEN->OPEN) creates CIRCUIT_STATE_CHANGE incident with correlated_ids
+- Backoff reset on successful probe
+- Refactored endpoint.py: extracted _attempt_model() reusable function with full detector + circuit breaker integration
+- Endpoint now checks breaker state before calling primary; OPEN returns 503, HALF_OPEN routes non-probe requests away
+- Wired CircuitBreakerManager into app.state.circuit_breaker in main.py
+- Files changed: src/proxy/circuit_breaker.py (new), src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - CircuitBreakerManager.get_state() handles OPEN->HALF_OPEN transition transparently on timer expiry
+  - try_acquire_probe() uses non-blocking lock check; callers must call report_probe_success/failure
+  - open_circuit() accepts cooldown_override_s for rate-limit-driven opens (Retry-After)
+  - _attempt_model() handles all detector recording + circuit opening in one place — use for fallback too (US-008)
+  - Avoid re-annotating `headers` variable in same scope even across early returns — mypy flags `no-redef`
 ---
