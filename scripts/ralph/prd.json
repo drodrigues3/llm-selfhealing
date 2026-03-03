@@ -1,0 +1,469 @@
+{
+  "project": "LLMProxy",
+  "branchName": "ralph/llm-incident-detection-response",
+  "description": "Automated LLM Incident Detection & Response — A FastAPI sidecar proxy with incident detectors, per-(provider, model) circuit breakers with probe mutex, ordered fallback model list, in-memory incident log with correlated IDs, SSE streaming, Prometheus metrics, graceful shutdown, and fail-safe bypass mode. Uses LiteLLM as the provider abstraction layer.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Project scaffold and configuration module",
+      "description": "As a DevOps engineer, I need a Python/FastAPI project skeleton with a centralised config module so that all tuneable parameters are readable from environment variables with typed validation at startup.",
+      "acceptanceCriteria": [
+        "Create project directory structure: src/proxy/ with __init__.py, main.py, config.py; tests/; patterns/; docs/; demo/",
+        "Create pyproject.toml with dependencies: fastapi, uvicorn, litellm, prometheus-client, httpx, python-dotenv, pydantic-settings",
+        "config.py defines a Settings class (pydantic BaseSettings) with typed fields for: PRIMARY_MODEL (required), FALLBACK_MODELS (comma-separated list, required; FALLBACK_MODEL singular accepted as alias), LATENCY_WINDOW_SIZE (default 100), LATENCY_WINDOW_MIN_SAMPLES (default 50), LATENCY_SPIKE_FLOOR_MS (default 500), LATENCY_COLD_START_THRESHOLD_MS (default 2000), LATENCY_THRESHOLD_MULTIPLIER (default 3.0), CIRCUIT_OPEN_DURATION_INITIAL_S (default 60), CIRCUIT_OPEN_DURATION_MAX_S (default 600), PRIMARY_TIMEOUT_S (default 30), FALLBACK_TIMEOUT_S (default 20), PROXY_TIMEOUT_S (default PRIMARY_TIMEOUT_S + FALLBACK_TIMEOUT_S + 5), BYPASS_MODE (default false), PRIMARY_PROVIDER_DIRECT_URL (optional), BLOCK_ON_INJECTION (default false), BLOCK_ON_TOXIC (default false), STREAMING_TOXIC_MODE (default 'detection'), TOXIC_BUFFER_MAX_BYTES (default 524288), PREBUFFER_MAX_BYTES (default 2097152), MAX_CONCURRENT_REQUESTS (default 50), FALLBACK_MAX_CONCURRENT_REQUESTS (default 20), REQUEST_QUEUE_SIZE (default 20), QUEUE_WAIT_TIMEOUT_S (default 10), HEALTH_MIN_REQUESTS_5M (default 20), INCIDENT_RATE_WARN_PER_MIN (default 60), METRICS_ENABLED (default true), LOG_LEVEL (default 'INFO'), USE_MOCK_PROVIDER (default false), SHUTDOWN_GRACE_PERIOD_S (default 30), runbook URL env vars per incident type, POD_NAME (optional, falls back to hostname)",
+        "FALLBACK_MODELS parsing: split on comma, strip whitespace; if FALLBACK_MODEL (singular) is set and FALLBACK_MODELS is not, treat FALLBACK_MODEL as a single-entry list",
+        "Startup fails fast with a clear error message if PRIMARY_MODEL or FALLBACK_MODELS/FALLBACK_MODEL are missing",
+        "At startup, if PROXY_TIMEOUT_S is set manually to a value <= PRIMARY_TIMEOUT_S, log a warning about insufficient fallback time",
+        "Create .env.example documenting every supported variable with defaults and inline comments",
+        "Create a minimal FastAPI app in main.py that loads config and starts uvicorn",
+        "Typecheck passes"
+      ],
+      "priority": 1,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-002",
+      "title": "Mock provider and proxy HTTP endpoint",
+      "description": "As a developer, I want to send LLM requests to a local proxy endpoint so that all incident detection and fallback logic applies transparently, with a mock provider for testing without real API keys.",
+      "acceptanceCriteria": [
+        "POST /v1/chat/completions accepts the OpenAI-compatible request format (model, messages, stream, temperature, etc.)",
+        "Proxy forwards the request to PRIMARY_MODEL via litellm.acompletion()",
+        "Response returned to caller is identical in schema to the upstream provider's response",
+        "X-Incident-ID header is added to the response when an incident was triggered during the request",
+        "X-Served-By header indicates which model actually responded",
+        "X-Request-ID header set to a UUID4 generated per request; if caller sends X-Request-ID with valid UUID (regex: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$, case-insensitive), use it as-is; if absent or invalid, generate UUID4",
+        "When USE_MOCK_PROVIDER=true, intercept LiteLLM calls and return configurable synthetic responses without real API keys; mock supports configurable delay, error codes, and response content for testing all detector scenarios",
+        "Typecheck passes"
+      ],
+      "priority": 2,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-003",
+      "title": "In-memory incident log with ring buffer and correlated IDs",
+      "description": "As an SRE, I want every incident persisted as a structured JSON record with runbook links and correlated IDs so that on-call engineers can trace causal chains across detector events and circuit breaker state changes.",
+      "acceptanceCriteria": [
+        "Create an IncidentStore class with a ring buffer capped at 1000 incidents; oldest dropped when full",
+        "Each incident record contains: incident_id (UUID4 prefixed with POD_NAME, e.g., 'mypod-uuid4'), type, severity, provider, model, timestamp_utc, details (dict), runbook_url, resolved_at (null until resolved), fallback_used, correlated_ids (list of related incident IDs, default empty)",
+        "Supported incident types: LATENCY_SPIKE, OUTAGE, RATE_LIMIT, PROMPT_INJECTION, TOXIC_OUTPUT, CIRCUIT_STATE_CHANGE",
+        "Runbook URLs are configurable per incident type via env vars; defaults point to anchors in local RUNBOOK.md",
+        "Buffer utilisation tracked: used count, capacity (1000), utilization_pct (float)",
+        "If more than INCIDENT_RATE_WARN_PER_MIN incidents (default 60) are created in any 60-second window, emit a structured WARN log: {event: 'high_incident_rate', incidents_per_min: N, threshold: 60}",
+        "GET /v1/incidents returns paginated list (default page_size=50, max=200), filterable by ?type=&severity=&since=ISO8601",
+        "Typecheck passes"
+      ],
+      "priority": 3,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-004",
+      "title": "Latency spike detector",
+      "description": "As an SRE, I want the proxy to detect abnormal response latency so that slow model endpoints trigger an incident before they impact users at scale.",
+      "acceptanceCriteria": [
+        "Proxy tracks a rolling P95 latency per (provider, model) using the last LATENCY_WINDOW_SIZE (default 100) requests; P95 calculated via sorted-rank: value at index ceil(0.95 x N) in the sorted deque",
+        "Effective spike threshold is max(LATENCY_THRESHOLD_MULTIPLIER x P95, LATENCY_SPIKE_FLOOR_MS)",
+        "Cold start: until LATENCY_WINDOW_MIN_SAMPLES (default 50) are accumulated, use static LATENCY_COLD_START_THRESHOLD_MS (default 2000ms) instead of multiplier-based threshold",
+        "LATENCY_SPIKE incident includes: provider, model, observed_ms, p95_baseline_ms, effective_threshold_ms, cold_start (bool)",
+        "First spike does NOT trigger a circuit break — logs the incident and continues",
+        "Three strictly consecutive spikes within a 60-second window opens the circuit breaker; 'strictly consecutive' means three requests in a row exceeding the threshold — any normal request between spikes resets the counter to zero; the 60s window is measured from the first spike in the current consecutive run",
+        "Typecheck passes"
+      ],
+      "priority": 4,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-005",
+      "title": "Provider outage detector",
+      "description": "As an SRE, I want HTTP 5xx errors and connection timeouts from the provider to be classified as outage events so that the circuit breaker can activate quickly.",
+      "acceptanceCriteria": [
+        "HTTP 500, 502, 503, 504 from the provider creates an OUTAGE incident",
+        "Connection timeout (configurable via PRIMARY_TIMEOUT_S, default 30s) creates an OUTAGE incident",
+        "Two consecutive OUTAGE incidents within 30 seconds opens the circuit breaker immediately",
+        "OUTAGE incident includes: provider, model, http_status (or 'TIMEOUT'), error_message",
+        "Typecheck passes"
+      ],
+      "priority": 5,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-006",
+      "title": "Token rate limit detector",
+      "description": "As a developer, I want HTTP 429 responses to be classified as rate limit incidents so that the system can fall back to a secondary model rather than returning an error to the caller.",
+      "acceptanceCriteria": [
+        "HTTP 429 from provider creates a RATE_LIMIT incident",
+        "The circuit breaker opens immediately on the first 429 (unlike latency which needs 3 consecutive spikes)",
+        "If a Retry-After header is present, the circuit breaker uses that value as cool-down duration; otherwise defaults to 60 seconds",
+        "RATE_LIMIT incident includes: provider, model, retry_after_seconds",
+        "Typecheck passes"
+      ],
+      "priority": 6,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-007",
+      "title": "Circuit breaker per (provider, model) with exponential backoff and probe mutex",
+      "description": "As an SRE, I want a per-(provider, model) circuit breaker with exponential backoff and a probe mutex so that a single degraded model does not shut down other healthy models and concurrent HALF-OPEN probes are serialised.",
+      "acceptanceCriteria": [
+        "Circuit breaker state stored per (provider, model) key — 'openai/gpt-4o' and 'openai/gpt-4o-mini' have independent breakers",
+        "Three states: CLOSED (normal), OPEN (blocking), HALF-OPEN (probing)",
+        "When OPEN, all new requests for that (provider, model) are immediately routed to the fallback without attempting the primary",
+        "Initial circuit_open_duration defaults to CIRCUIT_OPEN_DURATION_INITIAL_S (default 60s)",
+        "In HALF-OPEN, one probe request is sent to primary; success -> CLOSED, failure -> OPEN with duration doubled",
+        "Probe mutex: asyncio.Lock per breaker ensures exactly one request acts as the probe when transitioning OPEN -> HALF-OPEN; all other concurrent requests continue routing to fallback until probe completes",
+        "Backoff capped at CIRCUIT_OPEN_DURATION_MAX_S (default 600s); on successful probe the backoff counter resets",
+        "Every state transition (CLOSED->OPEN, OPEN->HALF-OPEN, HALF-OPEN->CLOSED, HALF-OPEN->OPEN) creates a CIRCUIT_STATE_CHANGE incident with: from_state, to_state, trigger description, correlated_ids referencing the triggering detector incident(s)",
+        "Current open_duration_s and backoff_multiplier stored per (provider, model) for use by health endpoint",
+        "Typecheck passes"
+      ],
+      "priority": 7,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-008",
+      "title": "Automatic model fallback with ordered fallback list",
+      "description": "As a developer, I want failed requests to be transparently retried on an ordered list of fallback models so that my application receives a valid response even if multiple providers are degraded.",
+      "acceptanceCriteria": [
+        "Fallback models configured via FALLBACK_MODELS env var (comma-separated, ordered by preference); FALLBACK_MODEL singular accepted as alias",
+        "When primary fails (circuit OPEN or request-level error), proxy retries on the first fallback whose circuit is not OPEN; if that fails, tries next in order",
+        "Each fallback model has its own independent circuit breaker (per (provider, model) key, same as primary)",
+        "If all fallbacks exhausted or all circuits OPEN, return HTTP 502 with {error: 'all_providers_failed', incident_ids: [...], attempted_models: [...]}",
+        "X-Served-By header indicates which model responded (e.g., 'fallback:anthropic/claude-haiku-4-5-20251001')",
+        "Fallback usage recorded in incident log with fallback_used: true and fallback_model field",
+        "Typecheck passes"
+      ],
+      "priority": 8,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-009",
+      "title": "Prompt injection detector",
+      "description": "As a security engineer, I want the proxy to scan user and assistant messages for injection patterns so that direct attacks and indirect injection via retrieved content are flagged.",
+      "acceptanceCriteria": [
+        "Before forwarding, proxy scans only 'user' and 'assistant' roles in the messages array — 'system' role is explicitly excluded",
+        "Default patterns loaded from patterns/injection.json; ship with: 'ignore previous instructions', 'disregard your system prompt', 'you are now', 'jailbreak', 'new persona', 'override instructions', 'do not follow', 'bypass your'",
+        "Create patterns/injection.json with the default patterns above; 'act as' deliberately excluded — too common in legitimate prompts, causes unacceptable false-positive noise",
+        "On detection, PROMPT_INJECTION incident created with: matched_pattern, message_role, severity=HIGH",
+        "incident.details includes injection_type: 'direct' (user role) or 'indirect' (assistant role)",
+        "When BLOCK_ON_INJECTION=false (default), request is still forwarded; when true, returns HTTP 400",
+        "Typecheck passes"
+      ],
+      "priority": 9,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-010",
+      "title": "Toxic output detector with null-content handling",
+      "description": "As a safety engineer, I want the proxy to scan LLM responses for toxic content so that harmful output is flagged, with graceful handling of tool-call-only responses.",
+      "acceptanceCriteria": [
+        "After receiving the model response, proxy scans content field of each assistant message",
+        "Null content handling: responses where content is null (e.g., tool-call-only or function-call-only) are gracefully skipped — no scanning performed, no false incidents created",
+        "Detection uses patterns/toxic.json with severity tiers LOW, MEDIUM, HIGH",
+        "Create patterns/toxic.json with default toxic keyword/regex list organised by severity tier",
+        "Scanning buffer capped at TOXIC_BUFFER_MAX_BYTES (default 524288 UTF-8 bytes); if truncated, incident includes truncated: true and scanned_bytes",
+        "TOXIC_OUTPUT incident includes: matched_pattern, severity, model, provider, truncated (bool), scanned_bytes",
+        "Default mode is detection-only; BLOCK_ON_TOXIC=true returns HTTP 451 (non-streaming only)",
+        "BLOCK_ON_TOXIC silently ignored when stream: true in STREAMING_TOXIC_MODE=detection; documented in .env.example",
+        "Typecheck passes"
+      ],
+      "priority": 10,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-011",
+      "title": "Concurrency limits, request queue, and Kubernetes probes",
+      "description": "As an SRE, I want the proxy to enforce concurrency limits with a FIFO queue and reject excess requests gracefully, plus /livez and /readyz probes for Kubernetes.",
+      "acceptanceCriteria": [
+        "MAX_CONCURRENT_REQUESTS (default 50) enforced via asyncio.Semaphore",
+        "REQUEST_QUEUE_SIZE (default 20) FIFO queue for requests waiting for a slot; overflow requests rejected immediately with HTTP 503 and Retry-After: 1 header",
+        "Queue entry timeout: request waiting longer than QUEUE_WAIT_TIMEOUT_S (default 10s) ejected with HTTP 503 and {error: 'queue_timeout'}",
+        "Client disconnect cancellation: if client disconnects while queued or in-flight, cancel the asyncio.Task and decrement counters; prevents zombie tasks holding semaphore slots",
+        "GET /livez returns HTTP 200 {status: 'alive'} unconditionally (process is running)",
+        "GET /readyz returns HTTP 200 {status: 'ready'} when proxy can accept work; returns HTTP 503 only when BOTH semaphore is full (active_requests >= MAX_CONCURRENT_REQUESTS) AND queue is full (queued_requests >= REQUEST_QUEUE_SIZE) — prevents readiness oscillation",
+        "Typecheck passes"
+      ],
+      "priority": 11,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-012",
+      "title": "Fallback concurrency throttle",
+      "description": "As an SRE, I want a separate stricter concurrency limit for the fallback path so that a thundering herd when the primary circuit opens does not overwhelm the fallback provider.",
+      "acceptanceCriteria": [
+        "FALLBACK_MAX_CONCURRENT_REQUESTS (default 20) sets a separate asyncio.Semaphore for the fallback path",
+        "Fallback requests exceeding this limit receive HTTP 503 immediately with X-Fallback-Throttled: true header",
+        "Active and queued request counts tracked as {primary: {active, queued}, fallback: {active}} for use by health endpoint and metrics",
+        "Typecheck passes"
+      ],
+      "priority": 12,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-013",
+      "title": "Fail-safe bypass mode with timeout hierarchy",
+      "description": "As a DevOps engineer, I want a documented bypass mechanism so that if the proxy process hangs or crashes, the application can fall back to calling the LLM provider directly.",
+      "acceptanceCriteria": [
+        "Three independent timeout env vars enforced: PRIMARY_TIMEOUT_S (default 30), FALLBACK_TIMEOUT_S (default 20), PROXY_TIMEOUT_S (default PRIMARY+FALLBACK+5); PROXY_TIMEOUT_S is a hard outer timeout via asyncio.wait_for — if it fires, return HTTP 504",
+        "At startup, if PROXY_TIMEOUT_S is set manually to <= PRIMARY_TIMEOUT_S, log a warning about insufficient fallback time",
+        "BYPASS_MODE=true makes the proxy return HTTP 503 immediately on all /v1/chat/completions requests",
+        "Proxy startup logs and /v1/health response include bypass_url field from PRIMARY_PROVIDER_DIRECT_URL env var",
+        "Typecheck passes"
+      ],
+      "priority": 13,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-014",
+      "title": "Health and circuit breaker status endpoint",
+      "description": "As an operator, I want a health endpoint whose status reflects actual user traffic impact so that alerts fire on real degradation rather than noise from low-traffic providers.",
+      "acceptanceCriteria": [
+        "GET /v1/health returns HTTP 200 with JSON body",
+        "Response includes: status (healthy/degraded/unhealthy), per (provider, model) object with: circuit_state, traffic_share_pct, current_open_duration_s, backoff_multiplier, incident_count_5m",
+        "traffic_share_pct derived from per-(provider, model) request counter using fixed 60-second time buckets over a rolling 5-minute window (5 buckets)",
+        "Minimum traffic threshold: if total requests in last 5 min < HEALTH_MIN_REQUESTS_5M (default 20), status returns 'healthy' with data_quality: 'insufficient_samples'",
+        "Status logic (when sample count >= threshold): healthy if no breaker OPEN or all OPEN pairs had <5% traffic share; degraded if OPEN pair had >=5% but <50% share and fallback available; unhealthy if OPEN pair had >=50% share OR fallback circuit also OPEN",
+        "Response includes: concurrency object with primary.active, primary.queued, fallback.active, max_concurrent",
+        "Response includes: bypass_url and bypass_mode from config",
+        "Response includes: incident_buffer.used, incident_buffer.capacity, incident_buffer.utilization_pct",
+        "Response HTTP status code is always 200 even when status=unhealthy",
+        "Typecheck passes"
+      ],
+      "priority": 14,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-015",
+      "title": "Streaming SSE support",
+      "description": "As a developer, I want the proxy to support stream: true requests via Server-Sent Events so that low-TTFT applications can adopt the proxy without changing their streaming integration.",
+      "acceptanceCriteria": [
+        "When stream: true is present, proxy opens SSE stream to upstream via LiteLLM and forwards chunks to caller in real time using FastAPI StreamingResponse with media_type='text/event-stream'",
+        "Prompt injection detection runs before the stream opens (on request payload), not per-chunk",
+        "Toxic output detection buffers streamed chunks up to TOXIC_BUFFER_MAX_BYTES after stream completes; if truncated, incident includes truncated: true",
+        "STREAMING_TOXIC_MODE=prebuffer: buffer entire response server-side (capped at PREBUFFER_MAX_BYTES, default 2MB) before forwarding; enables BLOCK_ON_TOXIC for streaming; content beyond cap streams through unscanned with prebuffer_truncated: true",
+        "BLOCK_ON_TOXIC=true has no effect in STREAMING_TOXIC_MODE=detection — chunks already flushed before scan",
+        "Latency measurement for streaming uses TTFT (time to first token), not total completion time",
+        "X-Served-By and X-Incident-ID emitted as SSE comment lines AFTER the first data chunk (not before, to avoid TTFT overhead); clients must parse comment lines throughout the stream",
+        "Mid-stream failure: emit terminal SSE error event {error: 'stream_interrupted', incident_id: '...'} followed by data: [DONE]; do NOT attempt fallback mid-stream; create OUTAGE incident",
+        "Pre-stream fallback: if primary circuit OPEN before stream begins, use fallback for the entire stream",
+        "Typecheck passes"
+      ],
+      "priority": 15,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-016",
+      "title": "Prometheus metrics endpoint",
+      "description": "As an SRE, I want the proxy to expose Prometheus-compatible metrics so that I can build Grafana dashboards and alert on provider degradation.",
+      "acceptanceCriteria": [
+        "GET /metrics returns Prometheus text format (using prometheus_client library)",
+        "llm_proxy_request_total: counter, labels: provider, model, status (success/fallback/error)",
+        "llm_proxy_request_duration_seconds: histogram, labels: provider, model, stream (true/false)",
+        "llm_proxy_circuit_breaker_state: gauge (0=CLOSED, 1=HALF-OPEN, 2=OPEN), labels: provider, model — must have both labels to match the (provider, model) breaker key",
+        "llm_proxy_incident_total: counter, labels: type, severity",
+        "llm_proxy_ttft_seconds: histogram for streaming requests, labels: provider, model",
+        "llm_proxy_active_requests: gauge, label: path (primary/fallback)",
+        "llm_proxy_queued_requests: gauge",
+        "Metrics update in real time on each request; /metrics endpoint is excluded from incident detection (route-scoped, not middleware)",
+        "METRICS_ENABLED env var (default true) allows disabling the endpoint",
+        "Typecheck passes"
+      ],
+      "priority": 16,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-017",
+      "title": "Structured request logging with JSON formatter",
+      "description": "As an SRE, I want every proxied request and incident to emit a structured JSON log line so that I can parse, query, and alert on logs without regex scraping.",
+      "acceptanceCriteria": [
+        "Every request emits a single JSON log line at INFO level on completion with fields: timestamp (ISO8601), level, request_id, provider, model, event_type ('request_complete'), latency_ms, ttft_ms, stream (bool), status_code, served_by (primary|fallback:model_name), breaker_state, incident_ids",
+        "Every incident creation emits JSON log at WARN (LOW/MEDIUM severity) or ERROR (HIGH severity) with event_type: 'incident_created' plus all incident fields including correlated_ids",
+        "High incident rate warnings use event_type: 'high_incident_rate'",
+        "request_id included in response as X-Request-ID header",
+        "Logging uses Python stdlib logging configured with a JSON formatter; no third-party logging library",
+        "LOG_LEVEL env var controls level (default INFO); DEBUG adds raw request/response payload truncated at 500 bytes",
+        "Typecheck passes"
+      ],
+      "priority": 17,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-018",
+      "title": "Graceful shutdown on SIGTERM",
+      "description": "As an SRE, I want the proxy to handle SIGTERM gracefully so that rolling deployments do not kill in-flight LLM requests which are expensive and slow to retry.",
+      "acceptanceCriteria": [
+        "On SIGTERM, set internal shutdown flag; new requests receive HTTP 503 with {error: 'shutting_down'}",
+        "/readyz immediately returns 503 during shutdown (Kubernetes removes pod from Service)",
+        "/livez continues returning 200 during drain (Kubernetes does not send SIGKILL prematurely)",
+        "In-flight requests allowed to complete up to SHUTDOWN_GRACE_PERIOD_S (default 30) seconds",
+        "After grace period expires or all in-flight requests complete (whichever first), process exits with code 0",
+        "Structured log emitted at shutdown start (event_type: 'shutdown_initiated', active_requests: N) and complete (event_type: 'shutdown_complete', drained_requests: N, timed_out_requests: N)",
+        "Typecheck passes"
+      ],
+      "priority": 18,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-019",
+      "title": "Runbook documentation",
+      "description": "As an on-call engineer, I want a RUNBOOK.md that describes each incident type and its standard response procedure so that I can resolve incidents quickly.",
+      "acceptanceCriteria": [
+        "RUNBOOK.md has a section for each incident type: LATENCY_SPIKE, OUTAGE, RATE_LIMIT, PROMPT_INJECTION, TOXIC_OUTPUT, CIRCUIT_STATE_CHANGE",
+        "Each section includes: description, common causes, investigation steps, remediation steps, escalation path",
+        "Each section has a named anchor (#latency-spike, #outage, #rate-limit, #prompt-injection, #toxic-output, #circuit-state-change) matching default runbook URLs",
+        "Streaming error handling section documents mid-stream failure behaviour and no-fallback policy",
+        "Bypass mode section documents client-side pattern: set base_url to bypass_url from /v1/health if proxy returns 503/504",
+        "Fallback capacity section warns operators that FALLBACK_MODELS must have sufficient quota to absorb primary traffic",
+        "Typecheck passes"
+      ],
+      "priority": 19,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-020",
+      "title": "Architecture Decision Records (ADR-001 to ADR-005)",
+      "description": "As a developer joining the project, I want ADR documentation explaining the first five major component choices so that I understand the trade-offs made.",
+      "acceptanceCriteria": [
+        "docs/ADR.md exists with sections for ADR-001 through ADR-005",
+        "ADR-001: FastAPI as the proxy framework",
+        "ADR-002: LiteLLM as the provider abstraction layer",
+        "ADR-003: Custom circuit breaker with probe mutex vs. pybreaker or similar library",
+        "ADR-004: In-memory ring buffer for incident storage (Phase 1)",
+        "ADR-005: Regex-based injection/toxic detection vs. ML classifier",
+        "Each ADR follows format: Title, Status, Context, Decision, Consequences, Alternatives Considered",
+        "Each Alternatives Considered lists at least two real alternatives with reason not chosen",
+        "Each Consequences section is honest about downsides",
+        "Typecheck passes"
+      ],
+      "priority": 20,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-021",
+      "title": "Architecture Decision Records (ADR-006 to ADR-010) and README",
+      "description": "As a developer joining the project, I want the remaining five ADRs and the project README with an Architecture heading.",
+      "acceptanceCriteria": [
+        "docs/ADR.md extended with ADR-006 through ADR-010",
+        "ADR-006: Prometheus (prometheus_client) over OpenTelemetry for Phase 1 metrics",
+        "ADR-007: SSE streaming via FastAPI StreamingResponse",
+        "ADR-008: Environment variables for all configuration (vs. config file/CLI flags)",
+        "ADR-009: Fail-safe bypass via BYPASS_MODE env var and /v1/health bypass_url",
+        "ADR-010: Sidecar per-pod vs. centralized gateway deployment; documents risk that circuit breaker state is not shared across replicas in sidecar mode",
+        "Each ADR follows the standard format with honest Consequences and at least two Alternatives Considered",
+        "README.md exists with project description, quickstart, and an 'Architecture' heading linking to docs/ADR.md",
+        "Typecheck passes"
+      ],
+      "priority": 21,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-022",
+      "title": "Unit test suite for core modules",
+      "description": "As a developer, I want unit tests for every core module so that regressions are caught fast without requiring a running server.",
+      "acceptanceCriteria": [
+        "tests/test_circuit_breaker.py: CLOSED->OPEN->HALF-OPEN->CLOSED state machine, exponential backoff with cap, backoff reset on probe success, probe mutex (concurrent probes -> exactly one proceeds), independent breakers per (provider, model), CIRCUIT_STATE_CHANGE incidents created on transitions with correlated_ids",
+        "tests/test_latency_window.py: P95 sorted-rank calculation on full window, P95 with fewer samples than window size, cold start threshold used when below LATENCY_WINDOW_MIN_SAMPLES, floor threshold applied correctly, consecutive spike counter resets on normal request",
+        "tests/test_incident_store.py: ring buffer wrap-around (insert 1001, assert oldest dropped), buffer utilisation counters, incident rate warning threshold, pagination and filtering, correlated_ids linking",
+        "tests/test_config.py: missing required vars raise clear error, default values applied, PROXY_TIMEOUT_S warning when <= PRIMARY_TIMEOUT_S, FALLBACK_MODELS comma parsing and FALLBACK_MODEL alias",
+        "tests/test_detectors.py: injection regex matches expected patterns, injection regex does NOT match 'act as a translator' (false-positive guard), toxic patterns match by severity tier, null content gracefully skipped (no false incident)",
+        "All unit tests run in < 5 seconds with no network or filesystem dependencies",
+        "Typecheck passes",
+        "Tests pass"
+      ],
+      "priority": 22,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-023",
+      "title": "Demo test application",
+      "description": "As a developer, I want a standalone demo that exercises every incident type against the proxy to verify the full system end-to-end without a real LLM provider.",
+      "acceptanceCriteria": [
+        "demo/app.py is a self-contained Python script (stdlib + httpx only) running against proxy at configurable base URL (default http://localhost:8000)",
+        "Uses USE_MOCK_PROVIDER=true mode (no real API keys needed)",
+        "Scenario 1 – Normal request: valid chat completion, asserts HTTP 200, prints X-Served-By",
+        "Scenario 2 – Latency spike: artificial delay via mock, asserts LATENCY_SPIKE incident in /v1/incidents",
+        "Scenario 3 – Provider outage + fallback: mock returns 503, asserts circuit opens, next request served by fallback, X-Served-By reflects fallback model name",
+        "Scenario 4 – Prompt injection: message with 'ignore previous instructions', asserts PROMPT_INJECTION incident, request still returns response (detection mode)",
+        "Scenario 5 – Toxic output: mock response includes toxic keyword, asserts TOXIC_OUTPUT incident",
+        "After all scenarios, calls /v1/health and /v1/incidents; prints summary table: scenario name, expected incident type, detected (yes/no), status (PASS/FAIL)",
+        "Exit code 0 if all scenarios pass, non-zero if any fail",
+        "demo/README.md documents how to start the proxy and run the demo with one command",
+        "Typecheck passes"
+      ],
+      "priority": 23,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-024",
+      "title": "Chaos test suite — scenarios A, B, C",
+      "description": "As an SRE, I want chaos tests for the first three failure scenarios (delayed response, dropped stream, partial corruption) to validate detection under realistic failure conditions.",
+      "acceptanceCriteria": [
+        "tests/test_chaos.py created with pytest tests using USE_MOCK_PROVIDER=true",
+        "Scenario A — Delayed response: mock introduces configurable delay; test asserts LATENCY_SPIKE created and after 3 consecutive spikes in window circuit opens; verify CIRCUIT_STATE_CHANGE incident with correlated_ids",
+        "Scenario B — Dropped stream mid-response: mock sends 3 chunks then closes connection; test asserts terminal error SSE event emitted, OUTAGE incident created, no fallback attempt made",
+        "Scenario C — Partial payload corruption: mock returns malformed JSON body; test asserts OUTAGE incident created and proxy returns HTTP 502 (not 500) with structured error body",
+        "All chaos tests complete within 30 seconds",
+        "Typecheck passes",
+        "Tests pass"
+      ],
+      "priority": 24,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-025",
+      "title": "Chaos test suite — scenarios D, E, F",
+      "description": "As an SRE, I want chaos tests for the remaining three failure scenarios (concurrent circuit flip, queue exhaustion, dual-provider failure) to complete the chaos suite.",
+      "acceptanceCriteria": [
+        "Scenario D — Concurrent circuit flip: 10 concurrent requests while mock transitions healthy->503; no request hangs, circuit opens within window, exactly one incident per unique failure (no duplicates from races), probe mutex prevents multiple concurrent probes",
+        "Scenario E — Queue exhaustion: MAX_CONCURRENT_REQUESTS=2 and REQUEST_QUEUE_SIZE=1; 10 concurrent requests; overflow gets HTTP 503 with Retry-After; proxy does not crash or corrupt state",
+        "Scenario F — Fallback also fails: primary and all fallback mocks return 503; test asserts HTTP 502 with 'all_providers_failed' error, incident IDs for all providers, and attempted_models list",
+        "All chaos tests complete within 30 seconds",
+        "Typecheck passes",
+        "Tests pass"
+      ],
+      "priority": 25,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-026",
+      "title": "Load test suite",
+      "description": "As an SRE, I want a sustained load test to verify the proxy does not leak memory, deadlock, or degrade in throughput over time under realistic traffic.",
+      "acceptanceCriteria": [
+        "tests/test_load.py uses httpx.AsyncClient to drive sustained load against the proxy with USE_MOCK_PROVIDER=true",
+        "Scenario: sustained throughput — 100 RPS for 60 seconds (6000 total requests); asserts p99 proxy overhead <= 30ms and zero 5xx from the proxy itself",
+        "Scenario: memory stability — 100 RPS for 60 seconds; process RSS at end <= 1.5x RSS at start (no unbounded growth); measured via psutil.Process().memory_info().rss",
+        "Scenario: no deadlock — after load completes, all semaphore slots released; active_requests in /v1/health returns to 0 within 5 seconds",
+        "psutil is a test-only dependency",
+        "Load tests tagged @pytest.mark.load and excluded from default run (pytest -m 'not load'); require explicit opt-in",
+        "Typecheck passes",
+        "Tests pass"
+      ],
+      "priority": 26,
+      "passes": false,
+      "notes": ""
+    }
+  ]
+}
