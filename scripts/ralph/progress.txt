@@ -9,6 +9,9 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - Use `source .venv/bin/activate` before running any tools (mypy, pytest, etc.)
 - litellm imports are handled by mypy overrides in pyproject.toml — no `type: ignore[import-untyped]` needed
 - Mock provider uses global dataclass config; mutate via set_mock_config() for test scenarios
+- IncidentStore lives at app.state.incident_store; create incidents via store.create_incident()
+- LatencyDetector lives at app.state.latency_detector; call record_latency() then should_open_circuit()
+- Detectors create incidents via IncidentStore; circuit breaker signaling is separate from detection
 ---
 
 ## 2026-03-03 - US-001
@@ -35,4 +38,38 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - litellm mypy overrides in pyproject.toml mean `import litellm` needs no type: ignore
   - mypy strict catches `Returning Any` — need explicit typed variable for model_dump() results
   - MockProviderError carries status_code for simulating HTTP error codes from providers
+---
+
+## 2026-03-03 - US-003
+- Implemented IncidentStore class with ring buffer (deque maxlen=1000) in src/proxy/incident_store.py
+- Defined IncidentType and Severity enums, Incident dataclass with to_dict() serialization
+- Incident IDs prefixed with POD_NAME (e.g., "mypod-uuid4")
+- Runbook URLs configurable per incident type via Settings env vars, defaults to RUNBOOK.md anchors
+- Rate warning: tracks creation timestamps in 60s sliding window, logs structured WARN when exceeding threshold
+- Buffer utilisation tracked: used, capacity, utilization_pct
+- GET /v1/incidents endpoint with pagination (default 50, max 200) and filters: type, severity, since (ISO8601)
+- Wired IncidentStore into app.state in main.py with runbook URL overrides from settings
+- Files changed: src/proxy/incident_store.py (new), src/proxy/incidents_endpoint.py (new), src/proxy/main.py
+- **Learnings for future iterations:**
+  - IncidentStore is accessed via `request.app.state.incident_store` from any endpoint
+  - Use `IncidentType` enum values for type-safe incident creation
+  - Ring buffer uses deque(maxlen=N) — automatic eviction when full, no manual management needed
+  - Rate warning uses time.monotonic() for reliable timing; timestamps are pruned lazily on each create
+---
+
+## 2026-03-03 - US-004
+- Implemented LatencyDetector with rolling P95 window per (provider, model) in src/proxy/latency_detector.py
+- P95 via sorted-rank: value at index ceil(0.95 * N) - 1 in sorted deque
+- Cold start: uses static LATENCY_COLD_START_THRESHOLD_MS when below LATENCY_WINDOW_MIN_SAMPLES
+- Effective threshold = max(multiplier * P95, floor_ms)
+- Consecutive spike tracking: 3 strictly consecutive spikes within 60s signals circuit breaker should open; any normal request resets the counter
+- First spike logs incident but does NOT trigger circuit break
+- Integrated into endpoint.py: records latency after each successful request, checks for spikes
+- Wired LatencyDetector into app.state in main.py from settings
+- Files changed: src/proxy/latency_detector.py (new), src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - LatencyDetector is at app.state.latency_detector; use record_latency() then should_open_circuit()
+  - P95 sorted-rank uses 0-based index: ceil(0.95 * N) - 1
+  - Threshold computed BEFORE recording the sample (so new observation doesn't affect its own threshold)
+  - _key() uses model directly if it contains "/", otherwise constructs provider/model
 ---

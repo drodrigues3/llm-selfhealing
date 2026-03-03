@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
+from proxy.latency_detector import LatencyDetector
 from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,8 @@ async def chat_completions(request: Request) -> Response:
     served_by = f"primary:{model}"
     incident_id: str | None = None
 
+    latency_detector: LatencyDetector = request.app.state.latency_detector
+
     start_time = time.monotonic()
 
     try:
@@ -112,6 +115,20 @@ async def chat_completions(request: Request) -> Response:
             **extra_params,
         )
         elapsed_ms = (time.monotonic() - start_time) * 1000
+
+        # Latency spike detection
+        spike_id = latency_detector.record_latency(provider, model, elapsed_ms)
+        if spike_id:
+            incident_id = spike_id
+
+        # Check if circuit breaker should open (3 consecutive spikes in 60s)
+        correlated = latency_detector.should_open_circuit(provider, model)
+        if correlated:
+            logger.warning(
+                "3 consecutive latency spikes — circuit should open for %s (correlated: %s)",
+                model,
+                correlated,
+            )
 
         logger.info(
             "Request completed — model=%s latency_ms=%.1f request_id=%s",

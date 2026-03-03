@@ -11,6 +11,7 @@ from proxy.config import Settings
 from proxy.endpoint import chat_completions
 from proxy.incident_store import IncidentStore, IncidentType
 from proxy.incidents_endpoint import list_incidents
+from proxy.latency_detector import LatencyDetector
 
 
 def create_app() -> FastAPI:
@@ -49,6 +50,17 @@ def create_app() -> FastAPI:
     )
     incident_store.set_rate_warn_threshold(settings.INCIDENT_RATE_WARN_PER_MIN)
     app.state.incident_store = incident_store
+
+    # Latency detector
+    latency_detector = LatencyDetector(
+        incident_store=incident_store,
+        window_size=settings.LATENCY_WINDOW_SIZE,
+        min_samples=settings.LATENCY_WINDOW_MIN_SAMPLES,
+        spike_floor_ms=settings.LATENCY_SPIKE_FLOOR_MS,
+        cold_start_threshold_ms=settings.LATENCY_COLD_START_THRESHOLD_MS,
+        threshold_multiplier=settings.LATENCY_THRESHOLD_MULTIPLIER,
+    )
+    app.state.latency_detector = latency_detector
 
     @app.get("/livez")
     async def livez() -> dict[str, str]:
