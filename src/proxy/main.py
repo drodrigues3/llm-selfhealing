@@ -6,8 +6,10 @@ import logging
 
 import uvicorn
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse
 
 from proxy.circuit_breaker import CircuitBreakerManager
+from proxy.concurrency import ConcurrencyLimiter
 from proxy.config import Settings
 from proxy.endpoint import chat_completions
 from proxy.incident_store import IncidentStore, IncidentType
@@ -94,9 +96,27 @@ def create_app() -> FastAPI:
     )
     app.state.circuit_breaker = circuit_breaker
 
+    # Concurrency limiter
+    concurrency_limiter = ConcurrencyLimiter(
+        max_concurrent=settings.MAX_CONCURRENT_REQUESTS,
+        queue_size=settings.REQUEST_QUEUE_SIZE,
+        queue_timeout_s=settings.QUEUE_WAIT_TIMEOUT_S,
+    )
+    app.state.concurrency_limiter = concurrency_limiter
+
     @app.get("/livez")
     async def livez() -> dict[str, str]:
         return {"status": "alive"}
+
+    @app.get("/readyz")
+    async def readyz() -> Response:
+        limiter: ConcurrencyLimiter = app.state.concurrency_limiter
+        if limiter.is_fully_saturated():
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready"},
+            )
+        return JSONResponse(content={"status": "ready"})
 
     @app.post("/v1/chat/completions")
     async def post_chat_completions(request: Request) -> Response:

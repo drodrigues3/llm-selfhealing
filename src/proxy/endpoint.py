@@ -13,6 +13,7 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
 from proxy.circuit_breaker import CircuitBreakerManager, CircuitState
+from proxy.concurrency import ConcurrencyLimiter, QueueFullError, QueueTimeoutError
 from proxy.injection_detector import InjectionDetector
 from proxy.latency_detector import LatencyDetector
 from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
@@ -320,8 +321,8 @@ def _scan_toxic_and_maybe_block(
     return toxic_ids, None
 
 
-async def chat_completions(request: Request) -> Response:
-    """Handle POST /v1/chat/completions."""
+async def _handle_request(request: Request) -> Response:
+    """Core request handling logic (called after concurrency gate)."""
     from proxy.config import Settings
 
     settings: Settings = request.app.state.settings
@@ -552,3 +553,59 @@ async def chat_completions(request: Request) -> Response:
         },
         headers=resp_headers_fail,
     )
+
+
+async def chat_completions(request: Request) -> Response:
+    """Handle POST /v1/chat/completions with concurrency limiting."""
+    limiter: ConcurrencyLimiter = request.app.state.concurrency_limiter
+    request_id = _resolve_request_id(request)
+
+    try:
+        await limiter.acquire()
+    except QueueFullError:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "queue_full"},
+            headers={"Retry-After": "1", "X-Request-ID": request_id},
+        )
+    except QueueTimeoutError:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "queue_timeout"},
+            headers={"X-Request-ID": request_id},
+        )
+
+    try:
+        # Wrap in a task for client disconnect cancellation
+        task = asyncio.current_task()
+        disconnect_event = asyncio.Event()
+
+        async def _watch_disconnect() -> None:
+            """Watch for client disconnect and cancel the task."""
+            try:
+                while not await request.is_disconnected():
+                    await asyncio.sleep(0.5)
+                disconnect_event.set()
+                if task is not None and not task.done():
+                    task.cancel()
+            except asyncio.CancelledError:
+                pass
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            return await _handle_request(request)
+        except asyncio.CancelledError:
+            logger.info("Request cancelled (client disconnect), request_id=%s", request_id)
+            return JSONResponse(
+                status_code=499,
+                content={"error": "client_disconnected"},
+                headers={"X-Request-ID": request_id},
+            )
+        finally:
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+    finally:
+        limiter.release()

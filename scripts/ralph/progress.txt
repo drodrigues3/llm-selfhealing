@@ -24,6 +24,10 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - _attempt_model() is a reusable function for calling any model with full detector integration
 - _try_fallback_models() iterates FALLBACK_MODELS in order, skipping OPEN circuits; returns (result, served_by, incident_id, all_ids, attempted_models)
 - Fallback path triggered by: circuit OPEN, HALF_OPEN non-probe, or primary request-level error
+- ToxicOutputDetector lives at app.state.toxic_detector; patterns/toxic.json uses dict keyed by severity tier
+- _scan_toxic_and_maybe_block() in endpoint.py is a reusable helper for toxic scanning across all response paths
+- ConcurrencyLimiter lives at app.state.concurrency_limiter; acquire()/release() bracket request handling in chat_completions()
+- chat_completions() is the concurrency gate wrapper; _handle_request() contains the core request logic
 ---
 
 ## 2026-03-03 - US-001
@@ -167,4 +171,39 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - Pre-compiling re.compile(re.escape(pattern), re.IGNORECASE) at init avoids per-request regex compilation
   - Only first match per message is reported to avoid noise from overlapping patterns
   - Injection scan goes before circuit breaker check in endpoint.py — it's a pre-forwarding check
+---
+
+## 2026-03-03 - US-010
+- Implemented ToxicOutputDetector in src/proxy/toxic_detector.py following InjectionDetector pattern
+- Created patterns/toxic.json with severity tiers: HIGH (8 patterns), MEDIUM (6 patterns), LOW (5 patterns)
+- Null content handling: responses where content is None (tool-call-only) are gracefully skipped
+- Scanning buffer capped at TOXIC_BUFFER_MAX_BYTES; truncated flag and scanned_bytes included in incident details
+- Added _scan_toxic_and_maybe_block() helper in endpoint.py for DRY toxic scanning across primary/probe/fallback paths
+- BLOCK_ON_TOXIC=true returns HTTP 451 (non-streaming); silently ignored when stream=true in detection mode
+- Wired ToxicOutputDetector into app.state.toxic_detector in main.py
+- Files changed: patterns/toxic.json (new), src/proxy/toxic_detector.py (new), src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - ToxicOutputDetector lives at app.state.toxic_detector; call scan_response() post-completion
+  - Patterns file uses dict keyed by severity tier (HIGH/MEDIUM/LOW), not a flat array like injection.json
+  - _scan_toxic_and_maybe_block() is a reusable helper — call it in all paths (primary, probe, fallback)
+  - mypy requires assert for result on success paths when _attempt_model return type includes None
+  - for/else with break pattern used for breaking out of nested tier+pattern loops
+---
+
+## 2026-03-03 - US-011
+- Implemented ConcurrencyLimiter in src/proxy/concurrency.py with asyncio.Semaphore and bounded FIFO queue
+- MAX_CONCURRENT_REQUESTS enforced via semaphore; REQUEST_QUEUE_SIZE limits waiting requests
+- Queue entry timeout: requests waiting longer than QUEUE_WAIT_TIMEOUT_S ejected with HTTP 503 {error: 'queue_timeout'}
+- Overflow requests rejected immediately with HTTP 503 and Retry-After: 1 header
+- Client disconnect cancellation: watcher task monitors request.is_disconnected() and cancels the in-flight task
+- GET /readyz returns 200 {status: 'ready'} normally; 503 {status: 'not_ready'} when BOTH semaphore full AND queue full
+- GET /livez unchanged (already existed) — returns 200 {status: 'alive'} unconditionally
+- Refactored chat_completions() into _handle_request() (core logic) + chat_completions() (concurrency gate wrapper)
+- Files changed: src/proxy/concurrency.py (new), src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - ConcurrencyLimiter lives at app.state.concurrency_limiter; acquire() / release() bracket request handling
+  - QueueFullError and QueueTimeoutError are custom exceptions from concurrency module — catch in endpoint
+  - /readyz checks is_fully_saturated() which requires BOTH semaphore full AND queue full to return 503
+  - Client disconnect watcher uses asyncio.create_task with request.is_disconnected() polling
+  - Refactored chat_completions into _handle_request (core) wrapped by chat_completions (concurrency gate)
 ---
