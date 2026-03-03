@@ -85,6 +85,45 @@ class ConcurrencyLimiter:
         self._semaphore.release()
 
 
+class FallbackThrottle:
+    """Separate concurrency limiter for the fallback path.
+
+    Caps concurrent fallback requests at ``max_concurrent``.
+    Requests exceeding the limit are rejected immediately (no queue).
+    """
+
+    def __init__(self, max_concurrent: int) -> None:
+        self._max_concurrent = max_concurrent
+        self._active: int = 0
+
+    @property
+    def active_requests(self) -> int:
+        return self._active
+
+    @property
+    def max_concurrent(self) -> int:
+        return self._max_concurrent
+
+    def try_acquire(self) -> bool:
+        """Try to acquire a fallback slot without blocking.
+
+        Returns True if acquired, False if at capacity.
+        Single-threaded async — no lock needed.
+        """
+        if self._active >= self._max_concurrent:
+            return False
+        self._active += 1
+        return True
+
+    def release(self) -> None:
+        """Release a fallback concurrency slot."""
+        self._active -= 1
+
+
+class FallbackThrottledError(Exception):
+    """Raised when the fallback concurrency limit is exceeded."""
+
+
 class QueueFullError(Exception):
     """Raised when the request queue is at capacity."""
 

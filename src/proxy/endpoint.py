@@ -13,7 +13,12 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
 from proxy.circuit_breaker import CircuitBreakerManager, CircuitState
-from proxy.concurrency import ConcurrencyLimiter, QueueFullError, QueueTimeoutError
+from proxy.concurrency import (
+    ConcurrencyLimiter,
+    FallbackThrottle,
+    QueueFullError,
+    QueueTimeoutError,
+)
 from proxy.injection_detector import InjectionDetector
 from proxy.latency_detector import LatencyDetector
 from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
@@ -493,17 +498,37 @@ async def _handle_request(request: Request) -> Response:
             need_fallback = True
 
     # --- Fallback path ---
-    fb_result, fb_served_by, fb_incident_id, fb_all_ids, fb_attempted = await _try_fallback_models(
-        fallback_models=settings.FALLBACK_MODELS,
-        messages=messages,
-        use_mock=settings.USE_MOCK_PROVIDER,
-        extra_params=extra_params,
-        latency_detector=latency_detector,
-        outage_detector=outage_detector,
-        rate_limit_detector=rate_limit_detector,
-        circuit_breaker=circuit_breaker,
-        request_id=request_id,
-    )
+    fallback_throttle: FallbackThrottle = request.app.state.fallback_throttle
+
+    if not fallback_throttle.try_acquire():
+        logger.warning(
+            "Fallback throttled — at capacity (%d), request_id=%s",
+            fallback_throttle.max_concurrent,
+            request_id,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={"error": "fallback_throttled"},
+            headers={
+                "X-Request-ID": request_id,
+                "X-Fallback-Throttled": "true",
+            },
+        )
+
+    try:
+        fb_result, fb_served_by, fb_incident_id, fb_all_ids, fb_attempted = await _try_fallback_models(
+            fallback_models=settings.FALLBACK_MODELS,
+            messages=messages,
+            use_mock=settings.USE_MOCK_PROVIDER,
+            extra_params=extra_params,
+            latency_detector=latency_detector,
+            outage_detector=outage_detector,
+            rate_limit_detector=rate_limit_detector,
+            circuit_breaker=circuit_breaker,
+            request_id=request_id,
+        )
+    finally:
+        fallback_throttle.release()
 
     all_incident_ids.extend(fb_all_ids)
 

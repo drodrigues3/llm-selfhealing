@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from proxy.circuit_breaker import CircuitBreakerManager
-from proxy.concurrency import ConcurrencyLimiter
+from proxy.concurrency import ConcurrencyLimiter, FallbackThrottle
 from proxy.config import Settings
 from proxy.endpoint import chat_completions
 from proxy.incident_store import IncidentStore, IncidentType
@@ -103,6 +103,12 @@ def create_app() -> FastAPI:
         queue_timeout_s=settings.QUEUE_WAIT_TIMEOUT_S,
     )
     app.state.concurrency_limiter = concurrency_limiter
+
+    # Fallback concurrency throttle
+    fallback_throttle = FallbackThrottle(
+        max_concurrent=settings.FALLBACK_MAX_CONCURRENT_REQUESTS,
+    )
+    app.state.fallback_throttle = fallback_throttle
 
     @app.get("/livez")
     async def livez() -> dict[str, str]:
