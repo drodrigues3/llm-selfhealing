@@ -1,0 +1,111 @@
+"""Mock LLM provider for testing without real API keys.
+
+When USE_MOCK_PROVIDER=true, this module intercepts LiteLLM calls and returns
+configurable synthetic responses. Supports configurable delay, error codes,
+and response content for testing all detector scenarios.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class MockConfig:
+    """Configuration for mock provider behaviour."""
+
+    delay_ms: float = 0
+    error_code: int | None = None
+    error_message: str = "mock error"
+    response_content: str = "This is a mock response from the LLM proxy test provider."
+    model: str = "mock/default"
+
+
+# Global mock config — mutate to change behaviour between requests.
+_mock_config = MockConfig()
+
+
+def get_mock_config() -> MockConfig:
+    """Return the current mock configuration."""
+    return _mock_config
+
+
+def set_mock_config(config: MockConfig) -> None:
+    """Replace the global mock configuration."""
+    global _mock_config
+    _mock_config = config
+
+
+def reset_mock_config() -> None:
+    """Reset mock configuration to defaults."""
+    global _mock_config
+    _mock_config = MockConfig()
+
+
+class MockProviderError(Exception):
+    """Raised when the mock provider is configured to return an error."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        self.status_code = status_code
+        self.message = message
+        super().__init__(f"MockProviderError({status_code}): {message}")
+
+
+@dataclass
+class MockChoice:
+    index: int = 0
+    message: dict[str, Any] = field(default_factory=lambda: {"role": "assistant", "content": ""})
+    finish_reason: str = "stop"
+
+
+@dataclass
+class MockUsage:
+    prompt_tokens: int = 10
+    completion_tokens: int = 20
+    total_tokens: int = 30
+
+
+@dataclass
+class MockResponse:
+    """Mimics litellm.ModelResponse structure."""
+
+    id: str = ""
+    object: str = "chat.completion"
+    created: int = 0
+    model: str = ""
+    choices: list[MockChoice] = field(default_factory=list)
+    usage: MockUsage = field(default_factory=MockUsage)
+
+    def __post_init__(self) -> None:
+        if not self.id:
+            self.id = f"chatcmpl-mock-{uuid.uuid4().hex[:12]}"
+        if not self.created:
+            self.created = int(time.time())
+
+
+async def mock_acompletion(
+    model: str,
+    messages: list[dict[str, Any]],
+    **kwargs: Any,
+) -> MockResponse:
+    """Drop-in async replacement for litellm.acompletion when mocking."""
+    cfg = get_mock_config()
+
+    if cfg.delay_ms > 0:
+        await asyncio.sleep(cfg.delay_ms / 1000.0)
+
+    if cfg.error_code is not None:
+        raise MockProviderError(cfg.error_code, cfg.error_message)
+
+    return MockResponse(
+        model=model,
+        choices=[
+            MockChoice(
+                message={"role": "assistant", "content": cfg.response_content},
+            ),
+        ],
+    )

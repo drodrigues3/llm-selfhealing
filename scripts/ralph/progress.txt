@@ -1,3 +1,38 @@
 # Ralph Progress Log
 Started: Tue Mar  3 06:05:25 -03 2026
+
+## Codebase Patterns
+- Use pydantic-settings BaseSettings for all configuration with env var binding
+- Project source lives in src/proxy/, installed as editable package
+- mypy strict mode enabled; avoid unnecessary `type: ignore` comments (pydantic-settings works cleanly with mypy)
+- Build backend is setuptools.build_meta (not _legacy)
+- Use `source .venv/bin/activate` before running any tools (mypy, pytest, etc.)
+- litellm imports are handled by mypy overrides in pyproject.toml — no `type: ignore[import-untyped]` needed
+- Mock provider uses global dataclass config; mutate via set_mock_config() for test scenarios
+---
+
+## 2026-03-03 - US-001
+- Implemented project scaffold: src/proxy/ with __init__.py, main.py, config.py; tests/; patterns/; docs/; demo/
+- Created pyproject.toml with all dependencies (fastapi, uvicorn, litellm, prometheus-client, httpx, python-dotenv, pydantic-settings)
+- Implemented Settings class with all typed fields, FALLBACK_MODELS comma parsing, FALLBACK_MODEL alias, PROXY_TIMEOUT_S auto-computation and warning, POD_NAME hostname fallback
+- Created .env.example with all variables documented
+- Created minimal FastAPI app with /livez endpoint
+- Files changed: pyproject.toml, src/proxy/__init__.py, src/proxy/config.py, src/proxy/main.py, src/proxy/py.typed, tests/__init__.py, .env.example, .gitignore
+- **Learnings for future iterations:**
+  - pydantic-settings v2 works cleanly with mypy strict — no type: ignore needed
+  - setuptools.backends._legacy:_Backend does not exist; use setuptools.build_meta
+  - System Python is externally-managed (PEP 668); must use .venv
+  - `model_validator(mode="after")` is the right place for cross-field validation in pydantic v2
+---
+
+## 2026-03-03 - US-002
+- Implemented POST /v1/chat/completions endpoint accepting OpenAI-compatible format
+- Created mock provider module (src/proxy/mock_provider.py) with configurable delay, error codes, and response content
+- Added X-Request-ID (UUID4, caller-supplied or generated), X-Served-By, X-Incident-ID headers
+- Proxy forwards to litellm.acompletion() or mock_acompletion() based on USE_MOCK_PROVIDER setting
+- Files changed: src/proxy/endpoint.py (new), src/proxy/mock_provider.py (new), src/proxy/main.py
+- **Learnings for future iterations:**
+  - litellm mypy overrides in pyproject.toml mean `import litellm` needs no type: ignore
+  - mypy strict catches `Returning Any` — need explicit typed variable for model_dump() results
+  - MockProviderError carries status_code for simulating HTTP error codes from providers
 ---

@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 
 from proxy.config import Settings
+from proxy.endpoint import chat_completions
 
 
 def create_app() -> FastAPI:
@@ -31,6 +32,10 @@ def create_app() -> FastAPI:
     @app.get("/livez")
     async def livez() -> dict[str, str]:
         return {"status": "alive"}
+
+    @app.post("/v1/chat/completions")
+    async def post_chat_completions(request: Request) -> Response:
+        return await chat_completions(request)
 
     return app
 
