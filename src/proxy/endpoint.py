@@ -206,6 +206,87 @@ async def _attempt_model(
         raise
 
 
+async def _try_fallback_models(
+    fallback_models: list[str],
+    messages: list[dict[str, Any]],
+    use_mock: bool,
+    extra_params: dict[str, Any],
+    latency_detector: LatencyDetector,
+    outage_detector: OutageDetector,
+    rate_limit_detector: RateLimitDetector,
+    circuit_breaker: CircuitBreakerManager,
+    request_id: str,
+) -> tuple[dict[str, Any] | None, str, str | None, list[str], list[str]]:
+    """Try fallback models in order.
+
+    Returns (result | None, served_by, incident_id | None, all_incident_ids, attempted_models).
+    """
+    all_incident_ids: list[str] = []
+    attempted_models: list[str] = []
+
+    for fb_model in fallback_models:
+        fb_provider = _extract_provider(fb_model)
+        fb_state = circuit_breaker.get_state(fb_provider, fb_model)
+
+        if fb_state == CircuitState.OPEN:
+            logger.info(
+                "Fallback %s circuit OPEN — skipping, request_id=%s",
+                fb_model,
+                request_id,
+            )
+            continue
+
+        # Handle HALF_OPEN: try to probe, skip if another probe in progress
+        fb_is_probe = False
+        if fb_state == CircuitState.HALF_OPEN:
+            fb_is_probe = await circuit_breaker.try_acquire_probe(fb_provider, fb_model)
+            if not fb_is_probe:
+                logger.info(
+                    "Fallback %s circuit HALF_OPEN, probe in progress — skipping, request_id=%s",
+                    fb_model,
+                    request_id,
+                )
+                continue
+
+        attempted_models.append(fb_model)
+
+        try:
+            result, elapsed_ms, fb_incident_id, _ = await _attempt_model(
+                model=fb_model,
+                messages=messages,
+                use_mock=use_mock,
+                extra_params=extra_params,
+                latency_detector=latency_detector,
+                outage_detector=outage_detector,
+                rate_limit_detector=rate_limit_detector,
+                circuit_breaker=circuit_breaker,
+                is_probe=fb_is_probe,
+            )
+
+            served_by = f"fallback:{fb_model}"
+            logger.info(
+                "Fallback succeeded — model=%s latency_ms=%.1f request_id=%s",
+                fb_model,
+                elapsed_ms,
+                request_id,
+            )
+            if fb_incident_id:
+                all_incident_ids.append(fb_incident_id)
+
+            return result, served_by, fb_incident_id, all_incident_ids, attempted_models
+
+        except (MockProviderError, asyncio.TimeoutError, Exception) as exc:
+            logger.warning(
+                "Fallback failed — model=%s error=%s request_id=%s",
+                fb_model,
+                str(exc),
+                request_id,
+            )
+            continue
+
+    return None, "", None, all_incident_ids, attempted_models
+
+
 async def chat_completions(request: Request) -> Response:
     """Handle POST /v1/chat/completions."""
     from proxy.config import Settings
@@ -226,6 +307,7 @@ async def chat_completions(request: Request) -> Response:
     provider = _extract_provider(model)
     served_by = f"primary:{model}"
     incident_id: str | None = None
+    all_incident_ids: list[str] = []
 
     latency_detector: LatencyDetector = request.app.state.latency_detector
     outage_detector: OutageDetector = request.app.state.outage_detector
@@ -235,136 +317,148 @@ async def chat_completions(request: Request) -> Response:
     # Check circuit breaker state for primary model
     breaker_state = circuit_breaker.get_state(provider, model)
 
+    need_fallback = False
+
     if breaker_state == CircuitState.OPEN:
-        # Circuit is OPEN — skip primary entirely
-        # (Fallback routing will be implemented in US-008; for now return 503)
+        # Circuit is OPEN — skip primary, go to fallback
         logger.warning(
-            "Circuit OPEN for %s — skipping primary request_id=%s",
+            "Circuit OPEN for %s — routing to fallback, request_id=%s",
             model,
             request_id,
         )
-        headers = {
-            "X-Request-ID": request_id,
-            "X-Served-By": served_by,
-        }
-        return JSONResponse(
-            status_code=503,
-            content={"error": "circuit_open", "detail": f"Circuit breaker is OPEN for {model}"},
-            headers=headers,
-        )
+        need_fallback = True
 
-    # Check if we should probe (HALF-OPEN state)
-    is_probe = False
-    if breaker_state == CircuitState.HALF_OPEN:
+    elif breaker_state == CircuitState.HALF_OPEN:
+        # Check if we should probe (HALF-OPEN state)
         is_probe = await circuit_breaker.try_acquire_probe(provider, model)
         if not is_probe:
             # Another request is already probing — route to fallback
-            # (Fallback routing in US-008; for now return 503)
             logger.info(
-                "Circuit HALF_OPEN, probe in progress for %s — skipping request_id=%s",
+                "Circuit HALF_OPEN, probe in progress for %s — routing to fallback, request_id=%s",
                 model,
                 request_id,
             )
-            headers = {
+            need_fallback = True
+        else:
+            # We are the probe — attempt primary
+            try:
+                result, elapsed_ms, incident_id, _ = await _attempt_model(
+                    model=model,
+                    messages=messages,
+                    use_mock=settings.USE_MOCK_PROVIDER,
+                    extra_params=extra_params,
+                    latency_detector=latency_detector,
+                    outage_detector=outage_detector,
+                    rate_limit_detector=rate_limit_detector,
+                    circuit_breaker=circuit_breaker,
+                    is_probe=True,
+                )
+
+                logger.info(
+                    "Probe succeeded — model=%s latency_ms=%.1f request_id=%s",
+                    model,
+                    elapsed_ms,
+                    request_id,
+                )
+
+                resp_headers = {
+                    "X-Request-ID": request_id,
+                    "X-Served-By": served_by,
+                }
+                if incident_id:
+                    resp_headers["X-Incident-ID"] = incident_id
+
+                return JSONResponse(content=result, headers=resp_headers)
+
+            except (MockProviderError, asyncio.TimeoutError, Exception):
+                # Probe failed — fall through to fallback
+                need_fallback = True
+
+    if not need_fallback:
+        # Normal CLOSED state — attempt primary
+        try:
+            result, elapsed_ms, incident_id, _ = await _attempt_model(
+                model=model,
+                messages=messages,
+                use_mock=settings.USE_MOCK_PROVIDER,
+                extra_params=extra_params,
+                latency_detector=latency_detector,
+                outage_detector=outage_detector,
+                rate_limit_detector=rate_limit_detector,
+                circuit_breaker=circuit_breaker,
+                is_probe=False,
+            )
+
+            logger.info(
+                "Request completed — model=%s latency_ms=%.1f request_id=%s",
+                model,
+                elapsed_ms,
+                request_id,
+            )
+
+            resp_headers = {
                 "X-Request-ID": request_id,
                 "X-Served-By": served_by,
             }
-            return JSONResponse(
-                status_code=503,
-                content={"error": "circuit_half_open", "detail": f"Probe in progress for {model}"},
-                headers=headers,
+            if incident_id:
+                resp_headers["X-Incident-ID"] = incident_id
+
+            return JSONResponse(content=result, headers=resp_headers)
+
+        except (MockProviderError, asyncio.TimeoutError, Exception) as exc:
+            logger.warning(
+                "Primary failed — model=%s error=%s request_id=%s, trying fallbacks",
+                model,
+                str(exc),
+                request_id,
             )
+            need_fallback = True
 
-    start_time = time.monotonic()
+    # --- Fallback path ---
+    fb_result, fb_served_by, fb_incident_id, fb_all_ids, fb_attempted = await _try_fallback_models(
+        fallback_models=settings.FALLBACK_MODELS,
+        messages=messages,
+        use_mock=settings.USE_MOCK_PROVIDER,
+        extra_params=extra_params,
+        latency_detector=latency_detector,
+        outage_detector=outage_detector,
+        rate_limit_detector=rate_limit_detector,
+        circuit_breaker=circuit_breaker,
+        request_id=request_id,
+    )
 
-    try:
-        result, elapsed_ms, incident_id, _ = await _attempt_model(
-            model=model,
-            messages=messages,
-            use_mock=settings.USE_MOCK_PROVIDER,
-            extra_params=extra_params,
-            latency_detector=latency_detector,
-            outage_detector=outage_detector,
-            rate_limit_detector=rate_limit_detector,
-            circuit_breaker=circuit_breaker,
-            is_probe=is_probe,
-        )
+    all_incident_ids.extend(fb_all_ids)
 
-        logger.info(
-            "Request completed — model=%s latency_ms=%.1f request_id=%s",
-            model,
-            elapsed_ms,
-            request_id,
-        )
-
+    if fb_result is not None:
         resp_headers = {
             "X-Request-ID": request_id,
-            "X-Served-By": served_by,
+            "X-Served-By": fb_served_by,
         }
-        if incident_id:
-            resp_headers["X-Incident-ID"] = incident_id
+        if fb_incident_id:
+            resp_headers["X-Incident-ID"] = fb_incident_id
 
-        return JSONResponse(content=result, headers=resp_headers)
+        return JSONResponse(content=fb_result, headers=resp_headers)
 
-    except MockProviderError as exc:
-        elapsed_ms = (time.monotonic() - start_time) * 1000
-        logger.warning(
-            "Provider error — model=%s status=%d latency_ms=%.1f request_id=%s",
-            model,
-            exc.status_code,
-            elapsed_ms,
-            request_id,
-        )
+    # All fallbacks exhausted
+    logger.error(
+        "All providers failed — primary=%s fallbacks=%s request_id=%s",
+        model,
+        settings.FALLBACK_MODELS,
+        request_id,
+    )
 
-        headers = {
-            "X-Request-ID": request_id,
-            "X-Served-By": served_by,
-        }
-        if incident_id:
-            headers["X-Incident-ID"] = incident_id
+    attempted_models = [model] + fb_attempted
+    resp_headers_fail = {
+        "X-Request-ID": request_id,
+        "X-Served-By": served_by,
+    }
 
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={"error": exc.message},
-            headers=headers,
-        )
-
-    except asyncio.TimeoutError:
-        elapsed_ms = (time.monotonic() - start_time) * 1000
-        logger.warning(
-            "Provider timeout — model=%s latency_ms=%.1f request_id=%s",
-            model,
-            elapsed_ms,
-            request_id,
-        )
-
-        headers = {
-            "X-Request-ID": request_id,
-            "X-Served-By": served_by,
-        }
-
-        return JSONResponse(
-            status_code=504,
-            content={"error": "timeout", "detail": f"Provider timeout after {settings.PRIMARY_TIMEOUT_S}s"},
-            headers=headers,
-        )
-
-    except Exception as exc:
-        elapsed_ms = (time.monotonic() - start_time) * 1000
-        logger.error(
-            "Unexpected error — model=%s error=%s latency_ms=%.1f request_id=%s",
-            model,
-            str(exc),
-            elapsed_ms,
-            request_id,
-        )
-        headers = {
-            "X-Request-ID": request_id,
-            "X-Served-By": served_by,
-        }
-
-        return JSONResponse(
-            status_code=502,
-            content={"error": "upstream_error", "detail": str(exc)},
-            headers=headers,
-        )
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": "all_providers_failed",
+            "incident_ids": all_incident_ids,
+            "attempted_models": attempted_models,
+        },
+        headers=resp_headers_fail,
+    )
