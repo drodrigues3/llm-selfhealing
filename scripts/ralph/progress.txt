@@ -28,6 +28,7 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - _scan_toxic_and_maybe_block() in endpoint.py is a reusable helper for toxic scanning across all response paths
 - ConcurrencyLimiter lives at app.state.concurrency_limiter; acquire()/release() bracket request handling in chat_completions()
 - chat_completions() is the concurrency gate wrapper; _handle_request() contains the core request logic
+- FallbackThrottle lives at app.state.fallback_throttle; try_acquire()/release() bracket fallback calls in _handle_request()
 ---
 
 ## 2026-03-03 - US-001
@@ -206,4 +207,33 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - /readyz checks is_fully_saturated() which requires BOTH semaphore full AND queue full to return 503
   - Client disconnect watcher uses asyncio.create_task with request.is_disconnected() polling
   - Refactored chat_completions into _handle_request (core) wrapped by chat_completions (concurrency gate)
+---
+
+## 2026-03-03 - US-012
+- Implemented FallbackThrottle class in src/proxy/concurrency.py with separate concurrency limit for fallback path
+- FALLBACK_MAX_CONCURRENT_REQUESTS (default 20) caps concurrent fallback requests; excess rejected with HTTP 503 + X-Fallback-Throttled: true
+- FallbackThrottle uses simple counter (no asyncio.Semaphore needed — single-threaded async, no blocking acquire)
+- Active request counts tracked: primary via ConcurrencyLimiter (active, queued), fallback via FallbackThrottle (active)
+- Wired FallbackThrottle into app.state.fallback_throttle in main.py
+- Fallback throttle acquired/released in _handle_request() wrapping the _try_fallback_models() call
+- Files changed: src/proxy/concurrency.py, src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - FallbackThrottle is simpler than ConcurrencyLimiter — no queue, just a counter with try_acquire()/release()
+  - For single-threaded async code, a simple int counter suffices instead of asyncio.Semaphore for non-blocking acquire
+  - Fallback throttle wraps the entire _try_fallback_models() call, not individual model attempts
+  - FallbackThrottledError exists but is unused — throttle rejection handled inline in _handle_request()
+---
+
+## 2026-03-03 - US-013
+- Implemented BYPASS_MODE=true: returns HTTP 503 immediately on all /v1/chat/completions requests with bypass_url in response body and X-Bypass-URL header
+- Implemented PROXY_TIMEOUT_S as hard outer timeout via asyncio.wait_for wrapping _handle_request(); returns HTTP 504 on timeout
+- Added GET /v1/health endpoint returning bypass_mode and bypass_url from config
+- Startup already logs bypass mode status and bypass URL (from US-001)
+- PROXY_TIMEOUT_S warning when <= PRIMARY_TIMEOUT_S already implemented in config.py (from US-001)
+- Files changed: src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - asyncio.wait_for wraps _handle_request inside the concurrency gate — timeout fires after concurrency is acquired but before release
+  - BYPASS_MODE check is placed before concurrency limiter.acquire() to avoid consuming a semaphore slot for rejected requests
+  - /v1/health is a minimal stub for now — US-014 will expand it with full circuit breaker status and traffic share logic
+  - The TimeoutError from asyncio.wait_for is caught in the outer chat_completions, not in _handle_request
 ---

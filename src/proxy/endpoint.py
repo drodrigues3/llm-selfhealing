@@ -582,6 +582,25 @@ async def _handle_request(request: Request) -> Response:
 
 async def chat_completions(request: Request) -> Response:
     """Handle POST /v1/chat/completions with concurrency limiting."""
+    from proxy.config import Settings
+
+    settings: Settings = request.app.state.settings
+
+    # --- Bypass mode: reject immediately ---
+    if settings.BYPASS_MODE:
+        request_id = _resolve_request_id(request)
+        resp_headers: dict[str, str] = {"X-Request-ID": request_id}
+        if settings.PRIMARY_PROVIDER_DIRECT_URL:
+            resp_headers["X-Bypass-URL"] = settings.PRIMARY_PROVIDER_DIRECT_URL
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "bypass_mode_enabled",
+                "bypass_url": settings.PRIMARY_PROVIDER_DIRECT_URL or "",
+            },
+            headers=resp_headers,
+        )
+
     limiter: ConcurrencyLimiter = request.app.state.concurrency_limiter
     request_id = _resolve_request_id(request)
 
@@ -618,7 +637,22 @@ async def chat_completions(request: Request) -> Response:
 
         watcher = asyncio.create_task(_watch_disconnect())
         try:
-            return await _handle_request(request)
+            proxy_timeout = settings.PROXY_TIMEOUT_S
+            return await asyncio.wait_for(
+                _handle_request(request),
+                timeout=float(proxy_timeout) if proxy_timeout else None,
+            )
+        except asyncio.TimeoutError:
+            logger.error(
+                "Proxy timeout (%ss) exceeded, request_id=%s",
+                settings.PROXY_TIMEOUT_S,
+                request_id,
+            )
+            return JSONResponse(
+                status_code=504,
+                content={"error": "proxy_timeout"},
+                headers={"X-Request-ID": request_id},
+            )
         except asyncio.CancelledError:
             logger.info("Request cancelled (client disconnect), request_id=%s", request_id)
             return JSONResponse(

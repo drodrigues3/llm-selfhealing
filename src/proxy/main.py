@@ -114,6 +114,14 @@ def create_app() -> FastAPI:
     async def livez() -> dict[str, str]:
         return {"status": "alive"}
 
+    @app.get("/v1/health")
+    async def health() -> Response:
+        return JSONResponse(content={
+            "status": "healthy",
+            "bypass_mode": settings.BYPASS_MODE,
+            "bypass_url": settings.PRIMARY_PROVIDER_DIRECT_URL or "",
+        })
+
     @app.get("/readyz")
     async def readyz() -> Response:
         limiter: ConcurrencyLimiter = app.state.concurrency_limiter
