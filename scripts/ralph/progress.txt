@@ -18,6 +18,9 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - CircuitBreakerManager lives at app.state.circuit_breaker; call open_circuit() to open, get_state() to check
 - CircuitBreaker uses asyncio.Lock per breaker for probe mutex; try_acquire_probe() is non-blocking
 - Detectors now call circuit_breaker.open_circuit() directly in endpoint.py _attempt_model() — no separate "should open" check needed
+- Pattern files live in patterns/ directory as JSON arrays; detectors load them at init via Path relative to source
+- InjectionDetector scans only 'user' and 'assistant' roles; 'system' is explicitly excluded
+- InjectionDetector pre-compiles case-insensitive regexes for each pattern at init
 - _attempt_model() is a reusable function for calling any model with full detector integration
 - _try_fallback_models() iterates FALLBACK_MODELS in order, skipping OPEN circuits; returns (result, served_by, incident_id, all_ids, attempted_models)
 - Fallback path triggered by: circuit OPEN, HALF_OPEN non-probe, or primary request-level error
@@ -147,4 +150,21 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - Fallback path is reached from 3 scenarios: circuit OPEN, HALF_OPEN non-probe, or primary request failure
   - The except clause in chat_completions catches (MockProviderError, asyncio.TimeoutError, Exception) to handle all error types for fallback routing
   - Probe logic for HALF_OPEN must be handled before the normal CLOSED path to avoid attempting primary without probe flag
+---
+
+## 2026-03-03 - US-009
+- Implemented InjectionDetector in src/proxy/injection_detector.py
+- Created patterns/injection.json with 8 default patterns: 'ignore previous instructions', 'disregard your system prompt', 'you are now', 'jailbreak', 'new persona', 'override instructions', 'do not follow', 'bypass your'
+- 'act as' deliberately excluded to avoid false positives on legitimate prompts
+- Scans only 'user' and 'assistant' roles — 'system' role explicitly excluded
+- injection_type: 'direct' (user role) or 'indirect' (assistant role) included in details
+- BLOCK_ON_INJECTION=false (default): request still forwarded after detection; =true: returns HTTP 400
+- Integrated into endpoint.py: scanning runs before forwarding, before circuit breaker check
+- Wired InjectionDetector into app.state.injection_detector in main.py
+- Files changed: patterns/injection.json (new), src/proxy/injection_detector.py (new), src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - Pattern files in patterns/ are loaded at detector init; use Path relative to source root
+  - Pre-compiling re.compile(re.escape(pattern), re.IGNORECASE) at init avoids per-request regex compilation
+  - Only first match per message is reported to avoid noise from overlapping patterns
+  - Injection scan goes before circuit breaker check in endpoint.py — it's a pre-forwarding check
 ---
