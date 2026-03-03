@@ -12,6 +12,7 @@ from proxy.circuit_breaker import CircuitBreakerManager
 from proxy.concurrency import ConcurrencyLimiter, FallbackThrottle
 from proxy.config import Settings
 from proxy.endpoint import chat_completions
+from proxy.health_endpoint import health_endpoint
 from proxy.incident_store import IncidentStore, IncidentType
 from proxy.incidents_endpoint import list_incidents
 from proxy.injection_detector import InjectionDetector
@@ -19,6 +20,7 @@ from proxy.latency_detector import LatencyDetector
 from proxy.outage_detector import OutageDetector
 from proxy.rate_limit_detector import RateLimitDetector
 from proxy.toxic_detector import ToxicOutputDetector
+from proxy.traffic_tracker import TrafficTracker
 
 
 def create_app() -> FastAPI:
@@ -110,17 +112,17 @@ def create_app() -> FastAPI:
     )
     app.state.fallback_throttle = fallback_throttle
 
+    # Traffic tracker for health endpoint
+    traffic_tracker = TrafficTracker()
+    app.state.traffic_tracker = traffic_tracker
+
     @app.get("/livez")
     async def livez() -> dict[str, str]:
         return {"status": "alive"}
 
     @app.get("/v1/health")
-    async def health() -> Response:
-        return JSONResponse(content={
-            "status": "healthy",
-            "bypass_mode": settings.BYPASS_MODE,
-            "bypass_url": settings.PRIMARY_PROVIDER_DIRECT_URL or "",
-        })
+    async def health(request: Request) -> Response:
+        return await health_endpoint(request)
 
     @app.get("/readyz")
     async def readyz() -> Response:

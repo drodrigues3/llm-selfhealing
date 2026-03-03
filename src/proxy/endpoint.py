@@ -25,6 +25,7 @@ from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletio
 from proxy.outage_detector import OutageDetector
 from proxy.rate_limit_detector import RateLimitDetector
 from proxy.toxic_detector import ToxicOutputDetector
+from proxy.traffic_tracker import TrafficTracker
 
 logger = logging.getLogger(__name__)
 
@@ -372,6 +373,7 @@ async def _handle_request(request: Request) -> Response:
     rate_limit_detector: RateLimitDetector = request.app.state.rate_limit_detector
     circuit_breaker: CircuitBreakerManager = request.app.state.circuit_breaker
     toxic_detector: ToxicOutputDetector = request.app.state.toxic_detector
+    traffic_tracker: TrafficTracker = request.app.state.traffic_tracker
 
     # Check circuit breaker state for primary model
     breaker_state = circuit_breaker.get_state(provider, model)
@@ -430,6 +432,7 @@ async def _handle_request(request: Request) -> Response:
                 if toxic_block is not None:
                     return toxic_block
 
+                traffic_tracker.record_request(provider, model)
                 resp_headers = {
                     "X-Request-ID": request_id,
                     "X-Served-By": served_by,
@@ -477,6 +480,7 @@ async def _handle_request(request: Request) -> Response:
             if toxic_block is not None:
                 return toxic_block
 
+            traffic_tracker.record_request(provider, model)
             resp_headers = {
                 "X-Request-ID": request_id,
                 "X-Served-By": served_by,
@@ -544,6 +548,7 @@ async def _handle_request(request: Request) -> Response:
         if toxic_block is not None:
             return toxic_block
 
+        traffic_tracker.record_request(fb_provider, fb_model)
         resp_headers = {
             "X-Request-ID": request_id,
             "X-Served-By": fb_served_by,
