@@ -16,6 +16,7 @@ from proxy.injection_detector import InjectionDetector
 from proxy.latency_detector import LatencyDetector
 from proxy.outage_detector import OutageDetector
 from proxy.rate_limit_detector import RateLimitDetector
+from proxy.toxic_detector import ToxicOutputDetector
 
 
 def create_app() -> FastAPI:
@@ -77,6 +78,13 @@ def create_app() -> FastAPI:
     # Injection detector
     injection_detector = InjectionDetector(incident_store=incident_store)
     app.state.injection_detector = injection_detector
+
+    # Toxic output detector
+    toxic_detector = ToxicOutputDetector(
+        incident_store=incident_store,
+        buffer_max_bytes=settings.TOXIC_BUFFER_MAX_BYTES,
+    )
+    app.state.toxic_detector = toxic_detector
 
     # Circuit breaker manager
     circuit_breaker = CircuitBreakerManager(

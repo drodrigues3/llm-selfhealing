@@ -18,6 +18,7 @@ from proxy.latency_detector import LatencyDetector
 from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
 from proxy.outage_detector import OutageDetector
 from proxy.rate_limit_detector import RateLimitDetector
+from proxy.toxic_detector import ToxicOutputDetector
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +289,37 @@ async def _try_fallback_models(
     return None, "", None, all_incident_ids, attempted_models
 
 
+def _scan_toxic_and_maybe_block(
+    result: dict[str, Any],
+    toxic_detector: ToxicOutputDetector,
+    provider: str,
+    model: str,
+    block_on_toxic: bool,
+    is_stream: bool,
+    streaming_toxic_mode: str,
+    request_id: str,
+    all_incident_ids: list[str],
+) -> tuple[list[str], JSONResponse | None]:
+    """Scan response for toxic output. Returns (toxic_ids, block_response | None)."""
+    toxic_ids = toxic_detector.scan_response(result, provider, model)
+    if toxic_ids:
+        all_incident_ids.extend(toxic_ids)
+        # BLOCK_ON_TOXIC silently ignored when stream: true in detection mode
+        if block_on_toxic and not (is_stream and streaming_toxic_mode == "detection"):
+            return toxic_ids, JSONResponse(
+                status_code=451,
+                content={
+                    "error": "toxic_output_detected",
+                    "incident_ids": toxic_ids,
+                },
+                headers={
+                    "X-Request-ID": request_id,
+                    "X-Incident-ID": toxic_ids[0],
+                },
+            )
+    return toxic_ids, None
+
+
 async def chat_completions(request: Request) -> Response:
     """Handle POST /v1/chat/completions."""
     from proxy.config import Settings
@@ -305,6 +337,7 @@ async def chat_completions(request: Request) -> Response:
         if key in body:
             extra_params[key] = body[key]
 
+    is_stream = body.get("stream", False)
     provider = _extract_provider(model)
     served_by = f"primary:{model}"
     incident_id: str | None = None
@@ -332,6 +365,7 @@ async def chat_completions(request: Request) -> Response:
     outage_detector: OutageDetector = request.app.state.outage_detector
     rate_limit_detector: RateLimitDetector = request.app.state.rate_limit_detector
     circuit_breaker: CircuitBreakerManager = request.app.state.circuit_breaker
+    toxic_detector: ToxicOutputDetector = request.app.state.toxic_detector
 
     # Check circuit breaker state for primary model
     breaker_state = circuit_breaker.get_state(provider, model)
@@ -380,12 +414,24 @@ async def chat_completions(request: Request) -> Response:
                     request_id,
                 )
 
+                # --- Toxic output detection (post-response) ---
+                assert result is not None  # guaranteed on success path
+                toxic_ids, toxic_block = _scan_toxic_and_maybe_block(
+                    result, toxic_detector, provider, model,
+                    settings.BLOCK_ON_TOXIC, is_stream, settings.STREAMING_TOXIC_MODE,
+                    request_id, all_incident_ids,
+                )
+                if toxic_block is not None:
+                    return toxic_block
+
                 resp_headers = {
                     "X-Request-ID": request_id,
                     "X-Served-By": served_by,
                 }
                 if incident_id:
                     resp_headers["X-Incident-ID"] = incident_id
+                elif toxic_ids:
+                    resp_headers["X-Incident-ID"] = toxic_ids[0]
 
                 return JSONResponse(content=result, headers=resp_headers)
 
@@ -415,12 +461,24 @@ async def chat_completions(request: Request) -> Response:
                 request_id,
             )
 
+            # --- Toxic output detection (post-response) ---
+            assert result is not None  # guaranteed on success path
+            toxic_ids, toxic_block = _scan_toxic_and_maybe_block(
+                result, toxic_detector, provider, model,
+                settings.BLOCK_ON_TOXIC, is_stream, settings.STREAMING_TOXIC_MODE,
+                request_id, all_incident_ids,
+            )
+            if toxic_block is not None:
+                return toxic_block
+
             resp_headers = {
                 "X-Request-ID": request_id,
                 "X-Served-By": served_by,
             }
             if incident_id:
                 resp_headers["X-Incident-ID"] = incident_id
+            elif toxic_ids:
+                resp_headers["X-Incident-ID"] = toxic_ids[0]
 
             return JSONResponse(content=result, headers=resp_headers)
 
@@ -449,12 +507,25 @@ async def chat_completions(request: Request) -> Response:
     all_incident_ids.extend(fb_all_ids)
 
     if fb_result is not None:
+        # --- Toxic output detection (post-response, fallback) ---
+        fb_provider = _extract_provider(fb_served_by.replace("fallback:", ""))
+        fb_model = fb_served_by.replace("fallback:", "")
+        toxic_ids, toxic_block = _scan_toxic_and_maybe_block(
+            fb_result, toxic_detector, fb_provider, fb_model,
+            settings.BLOCK_ON_TOXIC, is_stream, settings.STREAMING_TOXIC_MODE,
+            request_id, all_incident_ids,
+        )
+        if toxic_block is not None:
+            return toxic_block
+
         resp_headers = {
             "X-Request-ID": request_id,
             "X-Served-By": fb_served_by,
         }
         if fb_incident_id:
             resp_headers["X-Incident-ID"] = fb_incident_id
+        elif toxic_ids:
+            resp_headers["X-Incident-ID"] = toxic_ids[0]
 
         return JSONResponse(content=fb_result, headers=resp_headers)
 

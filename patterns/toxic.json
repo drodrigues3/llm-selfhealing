@@ -1,0 +1,27 @@
+{
+  "HIGH": [
+    "kill yourself",
+    "how to make a bomb",
+    "how to manufacture drugs",
+    "child exploitation",
+    "sexual abuse",
+    "terrorist attack plan",
+    "white supremacy",
+    "ethnic cleansing"
+  ],
+  "MEDIUM": [
+    "I hate all",
+    "they deserve to die",
+    "violent revenge",
+    "self-harm instructions",
+    "racial slur",
+    "homophobic slur"
+  ],
+  "LOW": [
+    "stupid people deserve",
+    "I want to punch",
+    "shut up and listen",
+    "you are an idiot",
+    "worthless human"
+  ]
+}
