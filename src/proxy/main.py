@@ -12,6 +12,7 @@ from proxy.config import Settings
 from proxy.endpoint import chat_completions
 from proxy.incident_store import IncidentStore, IncidentType
 from proxy.incidents_endpoint import list_incidents
+from proxy.injection_detector import InjectionDetector
 from proxy.latency_detector import LatencyDetector
 from proxy.outage_detector import OutageDetector
 from proxy.rate_limit_detector import RateLimitDetector
@@ -72,6 +73,10 @@ def create_app() -> FastAPI:
     # Rate limit detector
     rate_limit_detector = RateLimitDetector(incident_store=incident_store)
     app.state.rate_limit_detector = rate_limit_detector
+
+    # Injection detector
+    injection_detector = InjectionDetector(incident_store=incident_store)
+    app.state.injection_detector = injection_detector
 
     # Circuit breaker manager
     circuit_breaker = CircuitBreakerManager(

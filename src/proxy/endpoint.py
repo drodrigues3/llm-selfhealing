@@ -13,6 +13,7 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
 from proxy.circuit_breaker import CircuitBreakerManager, CircuitState
+from proxy.injection_detector import InjectionDetector
 from proxy.latency_detector import LatencyDetector
 from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
 from proxy.outage_detector import OutageDetector
@@ -308,6 +309,24 @@ async def chat_completions(request: Request) -> Response:
     served_by = f"primary:{model}"
     incident_id: str | None = None
     all_incident_ids: list[str] = []
+
+    # --- Prompt injection detection (before forwarding) ---
+    injection_detector: InjectionDetector = request.app.state.injection_detector
+    injection_ids = injection_detector.scan_messages(messages, provider, model)
+    if injection_ids:
+        all_incident_ids.extend(injection_ids)
+        if settings.BLOCK_ON_INJECTION:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "prompt_injection_detected",
+                    "incident_ids": injection_ids,
+                },
+                headers={
+                    "X-Request-ID": request_id,
+                    "X-Incident-ID": injection_ids[0],
+                },
+            )
 
     latency_detector: LatencyDetector = request.app.state.latency_detector
     outage_detector: OutageDetector = request.app.state.outage_detector
