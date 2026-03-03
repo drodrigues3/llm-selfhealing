@@ -19,6 +19,8 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - CircuitBreaker uses asyncio.Lock per breaker for probe mutex; try_acquire_probe() is non-blocking
 - Detectors now call circuit_breaker.open_circuit() directly in endpoint.py _attempt_model() — no separate "should open" check needed
 - _attempt_model() is a reusable function for calling any model with full detector integration
+- _try_fallback_models() iterates FALLBACK_MODELS in order, skipping OPEN circuits; returns (result, served_by, incident_id, all_ids, attempted_models)
+- Fallback path triggered by: circuit OPEN, HALF_OPEN non-probe, or primary request-level error
 ---
 
 ## 2026-03-03 - US-001
@@ -129,4 +131,20 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - open_circuit() accepts cooldown_override_s for rate-limit-driven opens (Retry-After)
   - _attempt_model() handles all detector recording + circuit opening in one place — use for fallback too (US-008)
   - Avoid re-annotating `headers` variable in same scope even across early returns — mypy flags `no-redef`
+---
+
+## 2026-03-03 - US-008
+- Implemented automatic model fallback with ordered fallback list in src/proxy/endpoint.py
+- Refactored chat_completions() to route to fallback models when primary fails (circuit OPEN, request error, or HALF_OPEN with probe in progress)
+- Added _try_fallback_models() function that iterates FALLBACK_MODELS in order, skipping models with OPEN circuits
+- Each fallback model uses its own independent circuit breaker via _attempt_model()
+- When all fallbacks exhausted, returns HTTP 502 with {error: "all_providers_failed", incident_ids: [...], attempted_models: [...]}
+- X-Served-By header reflects actual model: "primary:model" or "fallback:model"
+- Fallback models in HALF_OPEN state handled correctly: probe attempted, skip if another probe in progress
+- Files changed: src/proxy/endpoint.py
+- **Learnings for future iterations:**
+  - _try_fallback_models() returns a 5-tuple: (result, served_by, incident_id, all_incident_ids, attempted_models)
+  - Fallback path is reached from 3 scenarios: circuit OPEN, HALF_OPEN non-probe, or primary request failure
+  - The except clause in chat_completions catches (MockProviderError, asyncio.TimeoutError, Exception) to handle all error types for fallback routing
+  - Probe logic for HALF_OPEN must be handled before the normal CLOSED path to avoid attempting primary without probe flag
 ---
