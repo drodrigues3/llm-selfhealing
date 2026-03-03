@@ -9,6 +9,8 @@ from fastapi import FastAPI, Request, Response
 
 from proxy.config import Settings
 from proxy.endpoint import chat_completions
+from proxy.incident_store import IncidentStore, IncidentType
+from proxy.incidents_endpoint import list_incidents
 
 
 def create_app() -> FastAPI:
@@ -29,6 +31,25 @@ def create_app() -> FastAPI:
     app = FastAPI(title="LLM Proxy", version="0.1.0")
     app.state.settings = settings
 
+    # Build runbook URL overrides from settings
+    runbook_urls: dict[IncidentType, str] = {}
+    for itype, attr in (
+        (IncidentType.LATENCY_SPIKE, "RUNBOOK_URL_LATENCY_SPIKE"),
+        (IncidentType.OUTAGE, "RUNBOOK_URL_OUTAGE"),
+        (IncidentType.RATE_LIMIT, "RUNBOOK_URL_RATE_LIMIT"),
+        (IncidentType.PROMPT_INJECTION, "RUNBOOK_URL_PROMPT_INJECTION"),
+        (IncidentType.TOXIC_OUTPUT, "RUNBOOK_URL_TOXIC_OUTPUT"),
+        (IncidentType.CIRCUIT_STATE_CHANGE, "RUNBOOK_URL_CIRCUIT_STATE_CHANGE"),
+    ):
+        runbook_urls[itype] = getattr(settings, attr)
+
+    incident_store = IncidentStore(
+        pod_name=settings.POD_NAME or "",
+        runbook_urls=runbook_urls,
+    )
+    incident_store.set_rate_warn_threshold(settings.INCIDENT_RATE_WARN_PER_MIN)
+    app.state.incident_store = incident_store
+
     @app.get("/livez")
     async def livez() -> dict[str, str]:
         return {"status": "alive"}
@@ -36,6 +57,24 @@ def create_app() -> FastAPI:
     @app.post("/v1/chat/completions")
     async def post_chat_completions(request: Request) -> Response:
         return await chat_completions(request)
+
+    @app.get("/v1/incidents")
+    async def get_incidents(
+        request: Request,
+        type: str | None = None,
+        severity: str | None = None,
+        since: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> Response:
+        return await list_incidents(
+            request,
+            type=type,
+            severity=severity,
+            since=since,
+            page=page,
+            page_size=page_size,
+        )
 
     return app
 
