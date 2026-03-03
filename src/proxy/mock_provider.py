@@ -23,6 +23,7 @@ class MockConfig:
     error_message: str = "mock error"
     response_content: str = "This is a mock response from the LLM proxy test provider."
     model: str = "mock/default"
+    response_headers: dict[str, str] = field(default_factory=dict)
 
 
 # Global mock config — mutate to change behaviour between requests.
@@ -49,9 +50,15 @@ def reset_mock_config() -> None:
 class MockProviderError(Exception):
     """Raised when the mock provider is configured to return an error."""
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status_code = status_code
         self.message = message
+        self.headers: dict[str, str] = headers or {}
         super().__init__(f"MockProviderError({status_code}): {message}")
 
 
@@ -99,7 +106,7 @@ async def mock_acompletion(
         await asyncio.sleep(cfg.delay_ms / 1000.0)
 
     if cfg.error_code is not None:
-        raise MockProviderError(cfg.error_code, cfg.error_message)
+        raise MockProviderError(cfg.error_code, cfg.error_message, cfg.response_headers)
 
     return MockResponse(
         model=model,

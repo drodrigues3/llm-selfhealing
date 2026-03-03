@@ -13,6 +13,7 @@ from proxy.incident_store import IncidentStore, IncidentType
 from proxy.incidents_endpoint import list_incidents
 from proxy.latency_detector import LatencyDetector
 from proxy.outage_detector import OutageDetector
+from proxy.rate_limit_detector import RateLimitDetector
 
 
 def create_app() -> FastAPI:
@@ -66,6 +67,10 @@ def create_app() -> FastAPI:
     # Outage detector
     outage_detector = OutageDetector(incident_store=incident_store)
     app.state.outage_detector = outage_detector
+
+    # Rate limit detector
+    rate_limit_detector = RateLimitDetector(incident_store=incident_store)
+    app.state.rate_limit_detector = rate_limit_detector
 
     @app.get("/livez")
     async def livez() -> dict[str, str]:

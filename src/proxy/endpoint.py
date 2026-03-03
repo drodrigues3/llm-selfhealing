@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from proxy.latency_detector import LatencyDetector
 from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
 from proxy.outage_detector import OutageDetector
+from proxy.rate_limit_detector import RateLimitDetector
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,7 @@ async def chat_completions(request: Request) -> Response:
 
     latency_detector: LatencyDetector = request.app.state.latency_detector
     outage_detector: OutageDetector = request.app.state.outage_detector
+    rate_limit_detector: RateLimitDetector = request.app.state.rate_limit_detector
 
     start_time = time.monotonic()
 
@@ -162,8 +164,32 @@ async def chat_completions(request: Request) -> Response:
             request_id,
         )
 
+        # Rate limit detection for 429
+        if RateLimitDetector.is_rate_limited(exc.status_code):
+            retry_after: float | None = None
+            retry_after_header = exc.headers.get("Retry-After", "")
+            if retry_after_header:
+                try:
+                    retry_after = float(retry_after_header)
+                except ValueError:
+                    retry_after = None
+
+            rl_incident_id, cooldown = rate_limit_detector.record_rate_limit(
+                provider=provider,
+                model=model,
+                retry_after_seconds=retry_after,
+            )
+            incident_id = rl_incident_id
+
+            # Circuit breaker opens immediately on first 429
+            logger.warning(
+                "Rate limited — circuit should open for %s (cooldown=%.0fs, incident=%s)",
+                model,
+                cooldown,
+                rl_incident_id,
+            )
         # Outage detection for 5xx errors
-        if OutageDetector.is_outage_status(exc.status_code):
+        elif OutageDetector.is_outage_status(exc.status_code):
             outage_id = outage_detector.record_outage(
                 provider=provider,
                 model=model,
