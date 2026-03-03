@@ -12,6 +12,7 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - IncidentStore lives at app.state.incident_store; create incidents via store.create_incident()
 - LatencyDetector lives at app.state.latency_detector; call record_latency() then should_open_circuit()
 - Detectors create incidents via IncidentStore; circuit breaker signaling is separate from detection
+- OutageDetector lives at app.state.outage_detector; call record_outage() then should_open_circuit(); call record_success() on success
 ---
 
 ## 2026-03-03 - US-001
@@ -72,4 +73,20 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - P95 sorted-rank uses 0-based index: ceil(0.95 * N) - 1
   - Threshold computed BEFORE recording the sample (so new observation doesn't affect its own threshold)
   - _key() uses model directly if it contains "/", otherwise constructs provider/model
+---
+
+## 2026-03-03 - US-005
+- Implemented OutageDetector in src/proxy/outage_detector.py following LatencyDetector pattern
+- Classifies HTTP 500, 502, 503, 504 as OUTAGE incidents (via is_outage_status static method)
+- Handles asyncio.TimeoutError as OUTAGE with http_status='TIMEOUT'
+- Two consecutive outages within 30s signals circuit breaker should open
+- record_success() resets consecutive counter on successful requests
+- Integrated into endpoint.py: outage detection in MockProviderError and TimeoutError handlers
+- Wired OutageDetector into app.state.outage_detector in main.py
+- Files changed: src/proxy/outage_detector.py (new), src/proxy/endpoint.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - OutageDetector lives at app.state.outage_detector; call record_outage() then should_open_circuit()
+  - record_success() must be called on successful requests to reset the consecutive outage counter
+  - is_outage_status() is a static method — can be used without instance to classify status codes
+  - asyncio.TimeoutError is caught separately from general exceptions for proper TIMEOUT classification
 ---

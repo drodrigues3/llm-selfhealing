@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -13,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from proxy.latency_detector import LatencyDetector
 from proxy.mock_provider import MockProviderError, MockResponse, mock_acompletion
+from proxy.outage_detector import OutageDetector
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +106,7 @@ async def chat_completions(request: Request) -> Response:
     incident_id: str | None = None
 
     latency_detector: LatencyDetector = request.app.state.latency_detector
+    outage_detector: OutageDetector = request.app.state.outage_detector
 
     start_time = time.monotonic()
 
@@ -115,6 +118,9 @@ async def chat_completions(request: Request) -> Response:
             **extra_params,
         )
         elapsed_ms = (time.monotonic() - start_time) * 1000
+
+        # Successful request — reset outage consecutive counter
+        outage_detector.record_success(provider, model)
 
         # Latency spike detection
         spike_id = latency_detector.record_latency(provider, model, elapsed_ms)
@@ -155,6 +161,26 @@ async def chat_completions(request: Request) -> Response:
             elapsed_ms,
             request_id,
         )
+
+        # Outage detection for 5xx errors
+        if OutageDetector.is_outage_status(exc.status_code):
+            outage_id = outage_detector.record_outage(
+                provider=provider,
+                model=model,
+                http_status=exc.status_code,
+                error_message=exc.message,
+            )
+            incident_id = outage_id
+
+            # Check if circuit breaker should open (2 consecutive outages in 30s)
+            correlated = outage_detector.should_open_circuit(provider, model)
+            if correlated:
+                logger.warning(
+                    "2 consecutive outages — circuit should open for %s (correlated: %s)",
+                    model,
+                    correlated,
+                )
+
         headers = {
             "X-Request-ID": request_id,
             "X-Served-By": served_by,
@@ -165,6 +191,46 @@ async def chat_completions(request: Request) -> Response:
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": exc.message},
+            headers=headers,
+        )
+
+    except asyncio.TimeoutError:
+        elapsed_ms = (time.monotonic() - start_time) * 1000
+        logger.warning(
+            "Provider timeout — model=%s latency_ms=%.1f request_id=%s",
+            model,
+            elapsed_ms,
+            request_id,
+        )
+
+        # Timeout creates an OUTAGE incident
+        outage_id = outage_detector.record_outage(
+            provider=provider,
+            model=model,
+            http_status="TIMEOUT",
+            error_message=f"Connection timeout after {settings.PRIMARY_TIMEOUT_S}s",
+        )
+        incident_id = outage_id
+
+        # Check if circuit breaker should open
+        correlated = outage_detector.should_open_circuit(provider, model)
+        if correlated:
+            logger.warning(
+                "2 consecutive outages — circuit should open for %s (correlated: %s)",
+                model,
+                correlated,
+            )
+
+        headers = {
+            "X-Request-ID": request_id,
+            "X-Served-By": served_by,
+        }
+        if incident_id:
+            headers["X-Incident-ID"] = incident_id
+
+        return JSONResponse(
+            status_code=504,
+            content={"error": "timeout", "detail": f"Provider timeout after {settings.PRIMARY_TIMEOUT_S}s"},
             headers=headers,
         )
 

@@ -12,6 +12,7 @@ from proxy.endpoint import chat_completions
 from proxy.incident_store import IncidentStore, IncidentType
 from proxy.incidents_endpoint import list_incidents
 from proxy.latency_detector import LatencyDetector
+from proxy.outage_detector import OutageDetector
 
 
 def create_app() -> FastAPI:
@@ -61,6 +62,10 @@ def create_app() -> FastAPI:
         threshold_multiplier=settings.LATENCY_THRESHOLD_MULTIPLIER,
     )
     app.state.latency_detector = latency_detector
+
+    # Outage detector
+    outage_detector = OutageDetector(incident_store=incident_store)
+    app.state.outage_detector = outage_detector
 
     @app.get("/livez")
     async def livez() -> dict[str, str]:
