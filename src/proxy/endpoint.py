@@ -23,6 +23,7 @@ from proxy.concurrency import (
 )
 from proxy.injection_detector import InjectionDetector
 from proxy.latency_detector import LatencyDetector
+from proxy.logging_config import log_structured
 from proxy.mock_provider import (
     MockProviderError,
     MockResponse,
@@ -38,6 +39,45 @@ from proxy.traffic_tracker import TrafficTracker
 import proxy.metrics as prom_metrics
 
 logger = logging.getLogger(__name__)
+
+
+def _log_request_complete(
+    *,
+    request_id: str,
+    provider: str,
+    model: str,
+    latency_ms: float,
+    ttft_ms: float | None,
+    stream: bool,
+    status_code: int,
+    served_by: str,
+    breaker_state: str,
+    incident_ids: list[str],
+    response_body: dict[str, Any] | None = None,
+) -> None:
+    """Emit a single structured JSON log line on request completion."""
+    log_structured(logger, logging.INFO, {
+        "event_type": "request_complete",
+        "request_id": request_id,
+        "provider": provider,
+        "model": model,
+        "latency_ms": round(latency_ms, 2),
+        "ttft_ms": round(ttft_ms, 2) if ttft_ms is not None else None,
+        "stream": stream,
+        "status_code": status_code,
+        "served_by": served_by,
+        "breaker_state": breaker_state,
+        "incident_ids": incident_ids,
+    })
+
+    # DEBUG: log truncated response payload
+    if response_body is not None and logger.isEnabledFor(logging.DEBUG):
+        raw = json.dumps(response_body, default=str)
+        log_structured(logger, logging.DEBUG, {
+            "event_type": "response_payload",
+            "request_id": request_id,
+            "payload": raw[:500],
+        })
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -166,6 +206,7 @@ async def _stream_response(
     """
     start_time = time.monotonic()
     first_chunk_sent = False
+    ttft_ms: float | None = None
     buffered_content: list[str] = []
     buffered_bytes = 0
     truncated = False
@@ -228,6 +269,14 @@ async def _stream_response(
         prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status=status).inc()
         prom_metrics.REQUEST_DURATION_SECONDS.labels(provider=provider, model=model, stream="true").observe(total_s)
 
+        _log_request_complete(
+            request_id=request_id, provider=provider, model=model,
+            latency_ms=total_s * 1000, ttft_ms=ttft_ms if first_chunk_sent else None,
+            stream=True, status_code=200, served_by=served_by,
+            breaker_state=circuit_breaker.get_state(provider, model).name,
+            incident_ids=all_incident_ids,
+        )
+
     except (MockProviderError, asyncio.TimeoutError, Exception) as exc:
         # Mid-stream failure: emit terminal SSE error event
         elapsed_ms = (time.monotonic() - start_time) * 1000
@@ -249,6 +298,14 @@ async def _stream_response(
 
         # Prometheus: record error
         prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="error").inc()
+
+        _log_request_complete(
+            request_id=request_id, provider=provider, model=model,
+            latency_ms=elapsed_ms, ttft_ms=ttft_ms if first_chunk_sent else None,
+            stream=True, status_code=500, served_by=served_by,
+            breaker_state=circuit_breaker.get_state(provider, model).name,
+            incident_ids=all_incident_ids,
+        )
 
         error_event = {
             "error": "stream_interrupted",
@@ -375,6 +432,8 @@ async def _prebuffer_stream_response(
     prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status=status).inc()
     prom_metrics.REQUEST_DURATION_SECONDS.labels(provider=provider, model=model, stream="true").observe(total_s)
 
+    ttft_val = (first_chunk_time - start_time) * 1000 if first_chunk_time is not None else None
+
     # Toxic scan on buffered content
     if buffered_content:
         full_content = "".join(buffered_content)
@@ -387,6 +446,13 @@ async def _prebuffer_stream_response(
         if toxic_ids:
             all_incident_ids.extend(toxic_ids)
             if settings.BLOCK_ON_TOXIC:
+                _log_request_complete(
+                    request_id=request_id, provider=provider, model=model,
+                    latency_ms=total_s * 1000, ttft_ms=ttft_val,
+                    stream=True, status_code=451, served_by=served_by,
+                    breaker_state=circuit_breaker.get_state(provider, model).name,
+                    incident_ids=all_incident_ids,
+                )
                 return None, JSONResponse(
                     status_code=451,
                     content={
@@ -398,6 +464,14 @@ async def _prebuffer_stream_response(
                         "X-Incident-ID": toxic_ids[0],
                     },
                 )
+
+    _log_request_complete(
+        request_id=request_id, provider=provider, model=model,
+        latency_ms=total_s * 1000, ttft_ms=ttft_val,
+        stream=True, status_code=200, served_by=served_by,
+        breaker_state=circuit_breaker.get_state(provider, model).name,
+        incident_ids=all_incident_ids,
+    )
 
     # Build the SSE generator from buffered chunks
     async def _replay() -> AsyncIterator[str]:
@@ -855,6 +929,7 @@ async def _handle_request(request: Request) -> Response:
 
     settings: Settings = request.app.state.settings
     request_id = _resolve_request_id(request)
+    request_start = time.monotonic()
 
     body: dict[str, Any] = await request.json()
     model = body.get("model") or settings.PRIMARY_MODEL
@@ -867,6 +942,15 @@ async def _handle_request(request: Request) -> Response:
             extra_params[key] = body[key]
 
     is_stream = body.get("stream", False)
+
+    # DEBUG: log truncated request payload
+    if logger.isEnabledFor(logging.DEBUG):
+        raw_body = json.dumps(body, default=str)
+        log_structured(logger, logging.DEBUG, {
+            "event_type": "request_payload",
+            "request_id": request_id,
+            "payload": raw_body[:500],
+        })
 
     # --- Route streaming requests to the dedicated streaming handler ---
     if is_stream:
@@ -942,13 +1026,6 @@ async def _handle_request(request: Request) -> Response:
                     is_probe=True,
                 )
 
-                logger.info(
-                    "Probe succeeded — model=%s latency_ms=%.1f request_id=%s",
-                    model,
-                    elapsed_ms,
-                    request_id,
-                )
-
                 # --- Prometheus metrics ---
                 prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="success").inc()
                 prom_metrics.REQUEST_DURATION_SECONDS.labels(provider=provider, model=model, stream="false").observe(elapsed_ms / 1000.0)
@@ -961,6 +1038,12 @@ async def _handle_request(request: Request) -> Response:
                     request_id, all_incident_ids,
                 )
                 if toxic_block is not None:
+                    _log_request_complete(
+                        request_id=request_id, provider=provider, model=model,
+                        latency_ms=elapsed_ms, ttft_ms=None, stream=False,
+                        status_code=451, served_by=served_by,
+                        breaker_state="HALF_OPEN", incident_ids=all_incident_ids,
+                    )
                     return toxic_block
 
                 traffic_tracker.record_request(provider, model)
@@ -973,6 +1056,13 @@ async def _handle_request(request: Request) -> Response:
                 elif toxic_ids:
                     resp_headers["X-Incident-ID"] = toxic_ids[0]
 
+                _log_request_complete(
+                    request_id=request_id, provider=provider, model=model,
+                    latency_ms=elapsed_ms, ttft_ms=None, stream=False,
+                    status_code=200, served_by=served_by,
+                    breaker_state="HALF_OPEN", incident_ids=all_incident_ids,
+                    response_body=result,
+                )
                 return JSONResponse(content=result, headers=resp_headers)
 
             except (MockProviderError, asyncio.TimeoutError, Exception):
@@ -994,13 +1084,6 @@ async def _handle_request(request: Request) -> Response:
                 is_probe=False,
             )
 
-            logger.info(
-                "Request completed — model=%s latency_ms=%.1f request_id=%s",
-                model,
-                elapsed_ms,
-                request_id,
-            )
-
             # --- Prometheus metrics ---
             prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="success").inc()
             prom_metrics.REQUEST_DURATION_SECONDS.labels(provider=provider, model=model, stream="false").observe(elapsed_ms / 1000.0)
@@ -1013,6 +1096,12 @@ async def _handle_request(request: Request) -> Response:
                 request_id, all_incident_ids,
             )
             if toxic_block is not None:
+                _log_request_complete(
+                    request_id=request_id, provider=provider, model=model,
+                    latency_ms=elapsed_ms, ttft_ms=None, stream=False,
+                    status_code=451, served_by=served_by,
+                    breaker_state="CLOSED", incident_ids=all_incident_ids,
+                )
                 return toxic_block
 
             traffic_tracker.record_request(provider, model)
@@ -1025,6 +1114,13 @@ async def _handle_request(request: Request) -> Response:
             elif toxic_ids:
                 resp_headers["X-Incident-ID"] = toxic_ids[0]
 
+            _log_request_complete(
+                request_id=request_id, provider=provider, model=model,
+                latency_ms=elapsed_ms, ttft_ms=None, stream=False,
+                status_code=200, served_by=served_by,
+                breaker_state="CLOSED", incident_ids=all_incident_ids,
+                response_body=result,
+            )
             return JSONResponse(content=result, headers=resp_headers)
 
         except (MockProviderError, asyncio.TimeoutError, Exception) as exc:
@@ -1087,6 +1183,14 @@ async def _handle_request(request: Request) -> Response:
             request_id, all_incident_ids,
         )
         if toxic_block is not None:
+            _log_request_complete(
+                request_id=request_id, provider=fb_provider, model=fb_model,
+                latency_ms=(time.monotonic() - request_start) * 1000,
+                ttft_ms=None, stream=False,
+                status_code=451, served_by=fb_served_by,
+                breaker_state=circuit_breaker.get_state(fb_provider, fb_model).name,
+                incident_ids=all_incident_ids,
+            )
             return toxic_block
 
         traffic_tracker.record_request(fb_provider, fb_model)
@@ -1099,17 +1203,19 @@ async def _handle_request(request: Request) -> Response:
         elif toxic_ids:
             resp_headers["X-Incident-ID"] = toxic_ids[0]
 
+        _log_request_complete(
+            request_id=request_id, provider=fb_provider, model=fb_model,
+            latency_ms=(time.monotonic() - request_start) * 1000,
+            ttft_ms=None, stream=False,
+            status_code=200, served_by=fb_served_by,
+            breaker_state=circuit_breaker.get_state(fb_provider, fb_model).name,
+            incident_ids=all_incident_ids,
+            response_body=fb_result,
+        )
         return JSONResponse(content=fb_result, headers=resp_headers)
 
     # All fallbacks exhausted
     prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="error").inc()
-
-    logger.error(
-        "All providers failed — primary=%s fallbacks=%s request_id=%s",
-        model,
-        settings.FALLBACK_MODELS,
-        request_id,
-    )
 
     attempted_models = [model] + fb_attempted
     resp_headers_fail = {
@@ -1117,6 +1223,14 @@ async def _handle_request(request: Request) -> Response:
         "X-Served-By": served_by,
     }
 
+    _log_request_complete(
+        request_id=request_id, provider=provider, model=model,
+        latency_ms=(time.monotonic() - request_start) * 1000,
+        ttft_ms=None, stream=False,
+        status_code=502, served_by=served_by,
+        breaker_state=circuit_breaker.get_state(provider, model).name,
+        incident_ids=all_incident_ids,
+    )
     return JSONResponse(
         status_code=502,
         content={

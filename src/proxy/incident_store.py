@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
+from proxy.logging_config import log_structured
+
 logger = logging.getLogger(__name__)
 
 BUFFER_CAPACITY = 1000
@@ -131,6 +133,13 @@ class IncidentStore:
         self._buffer.append(incident)
         self._check_rate_warning()
 
+        # Structured log: WARN for LOW/MEDIUM, ERROR for HIGH
+        log_level = logging.ERROR if severity == Severity.HIGH else logging.WARNING
+        log_structured(logger, log_level, {
+            "event_type": "incident_created",
+            **incident.to_dict(),
+        })
+
         # Update Prometheus metric
         from proxy.metrics import INCIDENT_TOTAL
 
@@ -148,11 +157,11 @@ class IncidentStore:
             self._recent_timestamps.popleft()
         count = len(self._recent_timestamps)
         if count > self._rate_warn_threshold:
-            logger.warning(
-                '{"event": "high_incident_rate", "incidents_per_min": %d, "threshold": %d}',
-                count,
-                self._rate_warn_threshold,
-            )
+            log_structured(logger, logging.WARNING, {
+                "event_type": "high_incident_rate",
+                "incidents_per_min": count,
+                "threshold": self._rate_warn_threshold,
+            })
 
     def resolve(self, incident_id: str) -> bool:
         """Mark an incident as resolved. Returns True if found."""

@@ -37,6 +37,10 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - TTFT measured for streaming latency detection; X-Served-By/X-Incident-ID emitted as SSE comments after first chunk
 - Prometheus metrics defined in src/proxy/metrics.py; import as `import proxy.metrics as prom_metrics` in endpoint.py
 - Metrics are instrumented at: endpoint.py (request counters, duration, TTFT, active/queued), incident_store.py (incident counter), circuit_breaker.py (state gauge)
+- Structured JSON logging: use `log_structured(logger, level, dict)` from proxy.logging_config for machine-parseable logs
+- JSONFormatter in logging_config.py handles both structured dicts (via record.structured attribute) and regular string messages
+- Request completion logs use _log_request_complete() in endpoint.py with event_type: 'request_complete'
+- Incident creation logs are emitted automatically by IncidentStore.create_incident() with event_type: 'incident_created'
 ---
 
 ## 2026-03-03 - US-001
@@ -289,4 +293,22 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - Circuit breaker state gauge uses numeric mapping: CLOSED=0, HALF_OPEN=1, OPEN=2
   - Metrics labels must match the (provider, model) key pattern used by circuit breakers
   - ACTIVE_REQUESTS uses path label (primary/fallback) to distinguish between the two concurrency paths
+---
+
+## 2026-03-03 - US-017
+- Implemented structured JSON logging with Python stdlib logging configured with a custom JSONFormatter
+- Created src/proxy/logging_config.py with JSONFormatter, configure_logging(), and log_structured() helper
+- Every request emits a single JSON log line at INFO level on completion with fields: timestamp, level, request_id, provider, model, event_type, latency_ms, ttft_ms, stream, status_code, served_by, breaker_state, incident_ids
+- Every incident creation emits JSON log at WARN (LOW/MEDIUM) or ERROR (HIGH) with event_type: 'incident_created' plus all incident fields including correlated_ids
+- High incident rate warnings use event_type: 'high_incident_rate'
+- DEBUG level adds raw request/response payload truncated at 500 bytes
+- LOG_LEVEL env var controls level (default INFO)
+- Wired configure_logging() in main.py create_app() replacing logging.basicConfig()
+- Files changed: src/proxy/logging_config.py (new), src/proxy/endpoint.py, src/proxy/incident_store.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - log_structured() uses a custom 'structured' attribute on LogRecord; JSONFormatter checks for it and merges dict into log output
+  - LogRecord accepts arbitrary attributes — no type: ignore needed in mypy for setting record.structured
+  - JSONFormatter handles both structured dicts and regular logger.info("message") strings
+  - _log_request_complete() is the single place for request completion logging; add response_body kwarg for DEBUG payload logging
+  - configure_logging() must remove existing handlers before adding new one to avoid duplicate output
 ---

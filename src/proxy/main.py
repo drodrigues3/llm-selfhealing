@@ -17,6 +17,7 @@ from proxy.incident_store import IncidentStore, IncidentType
 from proxy.incidents_endpoint import list_incidents
 from proxy.injection_detector import InjectionDetector
 from proxy.latency_detector import LatencyDetector
+from proxy.logging_config import configure_logging
 from proxy.outage_detector import OutageDetector
 from proxy.rate_limit_detector import RateLimitDetector
 from proxy.toxic_detector import ToxicOutputDetector
@@ -27,7 +28,7 @@ def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = Settings()
 
-    logging.basicConfig(level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO))
+    configure_logging(settings.LOG_LEVEL)
     logger = logging.getLogger(__name__)
     logger.info(
         "LLM Proxy starting — primary=%s, fallbacks=%s, bypass=%s",
