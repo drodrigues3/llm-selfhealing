@@ -41,6 +41,8 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - Prometheus metrics defined in src/proxy/metrics.py; import as `import proxy.metrics as prom_metrics` in endpoint.py
 - Metrics are instrumented at: endpoint.py (request counters, duration, TTFT, active/queued), incident_store.py (incident counter), circuit_breaker.py (state gauge)
 - Structured JSON logging: use `log_structured(logger, level, dict)` from proxy.logging_config for machine-parseable logs
+- log_structured stores data in record.structured attribute; for caplog assertions use getattr(r, "structured", {})
+- For test isolation, use Settings(_env_file=None, ...) — no type: ignore needed
 - JSONFormatter in logging_config.py handles both structured dicts (via record.structured attribute) and regular string messages
 - Request completion logs use _log_request_complete() in endpoint.py with event_type: 'request_complete'
 - Incident creation logs are emitted automatically by IncidentStore.create_incident() with event_type: 'incident_created'
@@ -360,4 +362,36 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - ADR is a documentation-only story — no source code changes, only typecheck needed for quality gate
   - Each ADR should reference specific project components and decisions rather than being generic
   - Alternatives Considered should include genuine trade-offs, not strawman options
+---
+
+## 2026-03-03 - US-021
+- Extended docs/ADR.md with ADR-006 through ADR-010:
+  - ADR-006: Prometheus (prometheus_client) over OpenTelemetry for Phase 1 metrics
+  - ADR-007: SSE streaming via FastAPI StreamingResponse
+  - ADR-008: Environment variables for all configuration (pydantic-settings)
+  - ADR-009: Fail-safe bypass via BYPASS_MODE and /v1/health bypass_url
+  - ADR-010: Sidecar per-pod vs. centralized gateway deployment (circuit breaker state not shared)
+- Created README.md with project description, feature list, quickstart guide, endpoints table, configuration reference, and Architecture heading linking to docs/ADR.md
+- Files changed: docs/ADR.md, README.md (new)
+- **Learnings for future iterations:**
+  - ADR and README are documentation-only stories — no source code changes, only typecheck needed for quality gate
+  - README quickstart should show USE_MOCK_PROVIDER=true for zero-config local testing
+  - Architecture section in README should link to ADR.md and list all ADR titles for discoverability
+---
+
+## 2026-03-04 - US-022
+- Created unit test suite for all core modules: 80 tests, all passing in <5s
+- tests/test_circuit_breaker.py: state machine transitions, exponential backoff with cap, backoff reset, probe mutex serialization, independent per-(provider, model) breakers, CIRCUIT_STATE_CHANGE incidents with correlated_ids
+- tests/test_latency_window.py: P95 sorted-rank on full/partial windows, cold start threshold, floor threshold, consecutive spike counter reset on normal request, 3 consecutive spikes opens circuit, window expiry
+- tests/test_incident_store.py: ring buffer wrap-around (1001 inserts), buffer utilisation counters, rate warning threshold via structured logs, pagination/filtering, correlated_ids linking, to_dict roundtrip
+- tests/test_config.py: missing required vars raise clear error, default values, PROXY_TIMEOUT_S warning, FALLBACK_MODELS comma parsing, FALLBACK_MODEL alias, whitespace stripping
+- tests/test_detectors.py: injection patterns match (8 patterns), case insensitive, 'act as' false-positive guard, system role excluded, direct/indirect injection types, toxic severity tiers, null content skipped, buffer truncation
+- Fixed existing test_circuit_breaker.py: monotonic patches must stay active when checking state (OPEN duration is only 10s in tests), mypy operator error on object comparison
+- Files changed: tests/test_latency_window.py (new), tests/test_incident_store.py (new), tests/test_config.py (new), tests/test_detectors.py (new), tests/test_circuit_breaker.py (fixed)
+- **Learnings for future iterations:**
+  - log_structured() stores data in record.structured attribute, not record.message — use getattr(r, "structured", {}) for caplog assertions
+  - time.monotonic patches must cover ALL calls including get_state() checks — the 10s initial open duration means unpatched monotonic() will see timer as expired
+  - Toxic patterns in toxic.json must match exactly — use actual patterns from the file (e.g., "kill yourself" not "I will kill you")
+  - pydantic-settings Settings constructor accepts _env_file=None for test isolation without type: ignore comments
+  - All tests use no network/filesystem dependencies — IncidentStore and detectors work in-memory
 ---
