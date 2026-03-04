@@ -332,3 +332,32 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - Shutdown check placed before bypass mode check in chat_completions — shutdown takes precedence over everything
   - Process exit via SystemExit(0) after drain — clean exit code for container orchestrators
 ---
+
+## 2026-03-03 - US-019
+- Created RUNBOOK.md with sections for all 6 incident types: LATENCY_SPIKE, OUTAGE, RATE_LIMIT, PROMPT_INJECTION, TOXIC_OUTPUT, CIRCUIT_STATE_CHANGE
+- Each section includes: description, common causes, investigation steps, remediation steps, escalation path
+- Named anchors match default runbook URLs in config.py (#latency-spike, #outage, #rate-limit, #prompt-injection, #toxic-output, #circuit-state-change)
+- Added Streaming Error Handling section documenting mid-stream failure behaviour and no-fallback policy
+- Added Bypass Mode section with client-side failover pattern and code example
+- Added Fallback Capacity section warning operators about quota requirements
+- Files changed: RUNBOOK.md (new)
+- **Learnings for future iterations:**
+  - Runbook anchors must match the lowercase-hyphenated format used in config.py RUNBOOK_URL_* defaults
+  - RUNBOOK.md is a documentation-only story — no source code changes, only typecheck needed for quality gate
+---
+
+## 2026-03-03 - US-020
+- Created docs/ADR.md with Architecture Decision Records ADR-001 through ADR-005
+- ADR-001: FastAPI as the proxy framework — async-native, Pydantic integration, StreamingResponse for SSE
+- ADR-002: LiteLLM as the provider abstraction layer — unified acompletion() across 100+ providers
+- ADR-003: Custom circuit breaker with probe mutex — asyncio.Lock for probe serialization, correlated incident IDs on state transitions
+- ADR-004: In-memory ring buffer for incident storage — collections.deque with maxlen=1000, zero external dependencies
+- ADR-005: Regex-based injection/toxic detection — deterministic, sub-millisecond, externalized patterns in JSON files
+- Each ADR follows: Title, Status, Context, Decision, Consequences, Alternatives Considered format
+- Each has at least 2 real alternatives with reasons not chosen; consequences are honest about downsides
+- Files changed: docs/ADR.md (new)
+- **Learnings for future iterations:**
+  - ADR is a documentation-only story — no source code changes, only typecheck needed for quality gate
+  - Each ADR should reference specific project components and decisions rather than being generic
+  - Alternatives Considered should include genuine trade-offs, not strawman options
+---
