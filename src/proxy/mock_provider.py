@@ -25,6 +25,7 @@ class MockConfig:
     response_content: str = "This is a mock response from the LLM proxy test provider."
     model: str = "mock/default"
     response_headers: dict[str, str] = field(default_factory=dict)
+    model_filter: str | None = None  # If set, error/delay only applies to this model
 
 
 # Global mock config — mutate to change behaviour between requests.
@@ -112,6 +113,11 @@ class MockStreamChunk:
             self.created = int(time.time())
 
 
+def _model_matches_filter(cfg: MockConfig, model: str) -> bool:
+    """Check if model matches the config filter (or filter is unset)."""
+    return cfg.model_filter is None or cfg.model_filter in model
+
+
 async def mock_acompletion(
     model: str,
     messages: list[dict[str, Any]],
@@ -119,11 +125,12 @@ async def mock_acompletion(
 ) -> MockResponse:
     """Drop-in async replacement for litellm.acompletion when mocking."""
     cfg = get_mock_config()
+    matches = _model_matches_filter(cfg, model)
 
-    if cfg.delay_ms > 0:
+    if matches and cfg.delay_ms > 0:
         await asyncio.sleep(cfg.delay_ms / 1000.0)
 
-    if cfg.error_code is not None:
+    if matches and cfg.error_code is not None:
         raise MockProviderError(cfg.error_code, cfg.error_message, cfg.response_headers)
 
     return MockResponse(
@@ -143,11 +150,12 @@ async def mock_acompletion_stream(
 ) -> "AsyncIterator[MockStreamChunk]":
     """Streaming version of mock_acompletion — yields chunks."""
     cfg = get_mock_config()
+    matches = _model_matches_filter(cfg, model)
 
-    if cfg.delay_ms > 0:
+    if matches and cfg.delay_ms > 0:
         await asyncio.sleep(cfg.delay_ms / 1000.0)
 
-    if cfg.error_code is not None:
+    if matches and cfg.error_code is not None:
         raise MockProviderError(cfg.error_code, cfg.error_message, cfg.response_headers)
 
     chunk_id = f"chatcmpl-mock-{uuid.uuid4().hex[:12]}"

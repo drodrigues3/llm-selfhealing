@@ -931,7 +931,14 @@ async def _handle_request(request: Request) -> Response:
     request_id = _resolve_request_id(request)
     request_start = time.monotonic()
 
-    body: dict[str, Any] = await request.json()
+    try:
+        body: dict[str, Any] = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "invalid_json", "message": "Request body must be valid JSON"},
+            headers={"X-Request-ID": request_id},
+        )
     model = body.get("model") or settings.PRIMARY_MODEL
     messages: list[dict[str, Any]] = body.get("messages", [])
 

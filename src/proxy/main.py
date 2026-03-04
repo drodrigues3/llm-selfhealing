@@ -169,6 +169,43 @@ def create_app() -> FastAPI:
                 media_type=CONTENT_TYPE_LATEST,
             )
 
+    if settings.USE_MOCK_PROVIDER:
+
+        @app.post("/_mock/config")
+        async def post_mock_config(request: Request) -> Response:
+            """Configure mock provider behaviour at runtime (test only)."""
+            from proxy.mock_provider import MockConfig, set_mock_config, reset_mock_config
+
+            body = await request.json()
+            if body.get("reset"):
+                reset_mock_config()
+                return JSONResponse({"status": "reset"})
+            cfg = MockConfig(
+                delay_ms=body.get("delay_ms", 0),
+                error_code=body.get("error_code"),
+                error_message=body.get("error_message", "mock error"),
+                response_content=body.get("response_content",
+                    "This is a mock response from the LLM proxy test provider."),
+                response_headers=body.get("response_headers", {}),
+                model_filter=body.get("model_filter"),
+            )
+            set_mock_config(cfg)
+            return JSONResponse({"status": "configured"})
+
+        @app.post("/_mock/reset-state")
+        async def post_reset_state() -> Response:
+            """Reset all runtime state: circuit breakers, detectors, incidents (test only)."""
+            from proxy.mock_provider import reset_mock_config
+
+            reset_mock_config()
+            circuit_breaker._breakers.clear()
+            latency_detector._windows.clear()
+            latency_detector._consecutive.clear()
+            outage_detector._consecutive.clear()
+            incident_store._buffer.clear()
+            incident_store._recent_timestamps.clear()
+            return JSONResponse({"status": "state_reset"})
+
     @app.get("/v1/incidents")
     async def get_incidents(
         request: Request,
