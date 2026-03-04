@@ -46,6 +46,7 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - MockConfig.model_filter targets errors/delays to specific models; /_mock/config and /_mock/reset-state are test-only endpoints (USE_MOCK_PROVIDER=true)
 - FALLBACK_MODELS env var must use JSON array format (e.g., '["mock/fallback"]') when set via os.environ for pydantic-settings v2
 - For ASGI integration tests, use `from proxy.main import create_app` + httpx.ASGITransport — avoid importlib.reload
+- For load tests with latency assertions, stagger requests into sub-batches (10x10 per second) to avoid event loop contention
 - JSONFormatter in logging_config.py handles both structured dicts (via record.structured attribute) and regular string messages
 - Request completion logs use _log_request_complete() in endpoint.py with event_type: 'request_complete'
 - Incident creation logs are emitted automatically by IncidentStore.create_incident() with event_type: 'incident_created'
@@ -442,4 +443,21 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - asyncio.gather() with concurrent requests against ASGI transport works well for race condition testing; no need for separate processes
   - Queue exhaustion test needs mock delay (e.g., 200ms) to hold semaphore slots long enough for contention; without delay, requests complete too fast for queue to fill
   - Probe mutex test: sleep for circuit_open_duration + buffer before testing HALF_OPEN→CLOSED transition
+---
+
+## 2026-03-04 - US-026
+- Created tests/test_load.py with 3 load test scenarios, all tagged @pytest.mark.load
+- Scenario: sustained throughput — 100 RPS for 60 seconds (6000 requests) via staggered sub-batches (10x10 per second); asserts p99 proxy overhead <= 30ms and zero 5xx
+- Scenario: memory stability — 100 RPS for 60 seconds; asserts RSS at end <= 1.5x RSS at start via psutil.Process().memory_info().rss
+- Scenario: no deadlock — after 60s sustained load, verifies active_requests in /v1/health returns to 0 within 5 seconds
+- Added psutil as test-only dependency in pyproject.toml [project.optional-dependencies] dev
+- Added psutil to mypy overrides for ignore_missing_imports
+- Configured pytest addopts to exclude load tests by default (-m 'not load'); explicit opt-in via pytest -m load
+- Added load marker definition in pyproject.toml [tool.pytest.ini_options]
+- Files changed: tests/test_load.py (new), pyproject.toml
+- **Learnings for future iterations:**
+  - Sending 100 concurrent requests simultaneously via asyncio.gather causes event loop contention — stagger into sub-batches (10x10 per second) to stay under p99 30ms
+  - psutil is available as psutil.Process(os.getpid()).memory_info().rss for RSS measurement
+  - pytest addopts in pyproject.toml with -m 'not load' is the cleanest way to exclude markers from default runs while still allowing explicit opt-in
+  - ASGI transport in-process testing has higher per-request overhead than real uvicorn due to Python GIL and event loop sharing
 ---

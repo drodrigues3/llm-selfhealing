@@ -810,6 +810,30 @@ async def _attempt_model(
 
         raise
 
+    except Exception as exc:
+        # Generic error (e.g. malformed response, corrupt payload)
+        elapsed_ms = (time.monotonic() - start_time) * 1000
+
+        outage_id = outage_detector.record_outage(
+            provider=provider,
+            model=model,
+            http_status="ERROR",
+            error_message=str(exc),
+        )
+        incident_id = outage_id
+
+        correlated = outage_detector.should_open_circuit(provider, model)
+        if correlated:
+            circuit_breaker.open_circuit(provider, model, correlated_ids=correlated)
+
+        if is_probe:
+            circuit_breaker.report_probe_failure(
+                provider, model,
+                correlated_ids=[outage_id],
+            )
+
+        raise
+
 
 async def _try_fallback_models(
     fallback_models: list[str],

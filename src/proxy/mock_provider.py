@@ -26,6 +26,8 @@ class MockConfig:
     model: str = "mock/default"
     response_headers: dict[str, str] = field(default_factory=dict)
     model_filter: str | None = None  # If set, error/delay only applies to this model
+    stream_error_after_chunks: int | None = None  # Raise error after N chunks in streaming
+    corrupt_response: bool = False  # Raise RuntimeError simulating malformed JSON
 
 
 # Global mock config — mutate to change behaviour between requests.
@@ -133,6 +135,9 @@ async def mock_acompletion(
     if matches and cfg.error_code is not None:
         raise MockProviderError(cfg.error_code, cfg.error_message, cfg.response_headers)
 
+    if matches and cfg.corrupt_response:
+        raise RuntimeError("Malformed JSON response body: unexpected end of data")
+
     return MockResponse(
         model=model,
         choices=[
@@ -164,8 +169,15 @@ async def mock_acompletion_stream(
 
     # Split content into word-based chunks for realistic streaming
     words = content.split(" ") if content else [""]
+    chunks_sent = 0
     for i, word in enumerate(words):
+        # Mid-stream error simulation
+        if (matches and cfg.stream_error_after_chunks is not None
+                and chunks_sent >= cfg.stream_error_after_chunks):
+            raise RuntimeError("Stream interrupted: connection reset by peer")
+
         token = word if i == 0 else f" {word}"
+        chunks_sent += 1
         yield MockStreamChunk(
             id=chunk_id,
             created=created,

@@ -188,6 +188,8 @@ def create_app() -> FastAPI:
                     "This is a mock response from the LLM proxy test provider."),
                 response_headers=body.get("response_headers", {}),
                 model_filter=body.get("model_filter"),
+                stream_error_after_chunks=body.get("stream_error_after_chunks"),
+                corrupt_response=body.get("corrupt_response", False),
             )
             set_mock_config(cfg)
             return JSONResponse({"status": "configured"})
