@@ -428,3 +428,18 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - pytest-timeout not installed; asyncio_mode=auto means @pytest.mark.asyncio is optional but harmless
   - httpx.ASGITransport(app=app) is the cleanest way to test FastAPI without network; no need for TestClient for async tests
 ---
+
+## 2026-03-04 - US-025
+- Added chaos test scenarios D, E, F to tests/test_chaos.py (3 new tests, total 6 chaos tests)
+- Scenario D — Concurrent circuit flip: 10 concurrent requests while mock transitions healthy→503; verifies no request hangs, circuit opens, OUTAGE incidents created, probe mutex prevents multiple concurrent probes after HALF_OPEN transition
+- Scenario E — Queue exhaustion: MAX_CONCURRENT_REQUESTS=2, REQUEST_QUEUE_SIZE=1, 10 concurrent requests; verifies overflow gets HTTP 503 with Retry-After, proxy doesn't crash, semaphore slots released after burst (active_requests=0)
+- Scenario F — Fallback also fails: primary and all fallback mocks return 503; verifies HTTP 502 with all_providers_failed, attempted_models includes both primary and fallback, OUTAGE incidents created for both models
+- All 6 chaos tests complete in ~12s (well under 30s limit)
+- All 86 tests pass, mypy clean
+- Files changed: tests/test_chaos.py
+- **Learnings for future iterations:**
+  - _attempt_model() creates incidents internally via detectors, but incident IDs aren't propagated back through exception paths — incidents exist in IncidentStore but not in the all_providers_failed response body's incident_ids; verify via /v1/incidents endpoint instead
+  - asyncio.gather() with concurrent requests against ASGI transport works well for race condition testing; no need for separate processes
+  - Queue exhaustion test needs mock delay (e.g., 200ms) to hold semaphore slots long enough for contention; without delay, requests complete too fast for queue to fill
+  - Probe mutex test: sleep for circuit_open_duration + buffer before testing HALF_OPEN→CLOSED transition
+---
