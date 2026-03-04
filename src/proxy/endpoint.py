@@ -1245,8 +1245,19 @@ async def _handle_request(request: Request) -> Response:
 async def chat_completions(request: Request) -> Response:
     """Handle POST /v1/chat/completions with concurrency limiting."""
     from proxy.config import Settings
+    from proxy.shutdown import ShutdownManager
 
     settings: Settings = request.app.state.settings
+
+    # --- Shutdown mode: reject new requests immediately ---
+    shutdown_mgr: ShutdownManager = request.app.state.shutdown_manager
+    if shutdown_mgr.is_shutting_down:
+        request_id = _resolve_request_id(request)
+        return JSONResponse(
+            status_code=503,
+            content={"error": "shutting_down"},
+            headers={"X-Request-ID": request_id},
+        )
 
     # --- Bypass mode: reject immediately ---
     if settings.BYPASS_MODE:
@@ -1284,6 +1295,7 @@ async def chat_completions(request: Request) -> Response:
     prom_metrics.ACTIVE_REQUESTS.labels(path="primary").set(limiter.active_requests)
     prom_metrics.QUEUED_REQUESTS.set(limiter.queued_requests)
 
+    shutdown_mgr.track_request_start()
     try:
         # Wrap in a task for client disconnect cancellation
         task = asyncio.current_task()
@@ -1332,6 +1344,7 @@ async def chat_completions(request: Request) -> Response:
             except asyncio.CancelledError:
                 pass
     finally:
+        shutdown_mgr.track_request_end()
         limiter.release()
         prom_metrics.ACTIVE_REQUESTS.labels(path="primary").set(limiter.active_requests)
         prom_metrics.QUEUED_REQUESTS.set(limiter.queued_requests)

@@ -7,6 +7,9 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - mypy strict mode enabled; avoid unnecessary `type: ignore` comments (pydantic-settings works cleanly with mypy)
 - Build backend is setuptools.build_meta (not _legacy)
 - Use `source .venv/bin/activate` before running any tools (mypy, pytest, etc.)
+- ShutdownManager lives at app.state.shutdown_manager; check is_shutting_down before accepting requests
+- ShutdownManager.track_request_start()/track_request_end() bracket request handling in endpoint.py for drain counting
+- Signal handler installed via app.on_event("startup") to get the running event loop
 - litellm imports are handled by mypy overrides in pyproject.toml — no `type: ignore[import-untyped]` needed
 - Mock provider uses global dataclass config; mutate via set_mock_config() for test scenarios
 - IncidentStore lives at app.state.incident_store; create incidents via store.create_incident()
@@ -311,4 +314,21 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - JSONFormatter handles both structured dicts and regular logger.info("message") strings
   - _log_request_complete() is the single place for request completion logging; add response_body kwarg for DEBUG payload logging
   - configure_logging() must remove existing handlers before adding new one to avoid duplicate output
+---
+
+## 2026-03-03 - US-018
+- Implemented graceful shutdown on SIGTERM in src/proxy/shutdown.py
+- ShutdownManager class: sets shutdown flag on SIGTERM, rejects new requests with HTTP 503 {error: 'shutting_down'}
+- /readyz returns 503 during shutdown (Kubernetes removes pod from Service)
+- /livez continues returning 200 during drain (Kubernetes does not send SIGKILL prematurely)
+- In-flight requests drain up to SHUTDOWN_GRACE_PERIOD_S (default 30s) via asyncio.Event wait
+- Structured logs emitted: shutdown_initiated (with active_requests) and shutdown_complete (with drained_requests, timed_out_requests)
+- Signal handler installed on event loop at startup via app.on_event("startup")
+- Request tracking via track_request_start/track_request_end in endpoint.py chat_completions
+- Files changed: src/proxy/shutdown.py (new), src/proxy/main.py, src/proxy/endpoint.py
+- **Learnings for future iterations:**
+  - asyncio.AbstractEventLoop.add_signal_handler() not available on Windows — fallback to signal.signal() with call_soon_threadsafe
+  - ShutdownManager uses asyncio.Event for drain coordination — set when active_requests drops to 0
+  - Shutdown check placed before bypass mode check in chat_completions — shutdown takes precedence over everything
+  - Process exit via SystemExit(0) after drain — clean exit code for container orchestrators
 ---

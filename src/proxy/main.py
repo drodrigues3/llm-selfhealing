@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import uvicorn
@@ -20,6 +21,7 @@ from proxy.latency_detector import LatencyDetector
 from proxy.logging_config import configure_logging
 from proxy.outage_detector import OutageDetector
 from proxy.rate_limit_detector import RateLimitDetector
+from proxy.shutdown import ShutdownManager
 from proxy.toxic_detector import ToxicOutputDetector
 from proxy.traffic_tracker import TrafficTracker
 
@@ -117,6 +119,17 @@ def create_app() -> FastAPI:
     traffic_tracker = TrafficTracker()
     app.state.traffic_tracker = traffic_tracker
 
+    # Shutdown manager
+    shutdown_manager = ShutdownManager(
+        grace_period_s=float(settings.SHUTDOWN_GRACE_PERIOD_S),
+    )
+    app.state.shutdown_manager = shutdown_manager
+
+    @app.on_event("startup")
+    async def _install_signal_handlers() -> None:
+        loop = asyncio.get_running_loop()
+        shutdown_manager.install_signal_handler(loop)
+
     @app.get("/livez")
     async def livez() -> dict[str, str]:
         return {"status": "alive"}
@@ -127,6 +140,12 @@ def create_app() -> FastAPI:
 
     @app.get("/readyz")
     async def readyz() -> Response:
+        shutdown_mgr: ShutdownManager = app.state.shutdown_manager
+        if shutdown_mgr.is_shutting_down:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "reason": "shutting_down"},
+            )
         limiter: ConcurrencyLimiter = app.state.concurrency_limiter
         if limiter.is_fully_saturated():
             return JSONResponse(
