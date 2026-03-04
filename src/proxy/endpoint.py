@@ -35,6 +35,8 @@ from proxy.rate_limit_detector import RateLimitDetector
 from proxy.toxic_detector import ToxicOutputDetector
 from proxy.traffic_tracker import TrafficTracker
 
+import proxy.metrics as prom_metrics
+
 logger = logging.getLogger(__name__)
 
 _UUID_RE = re.compile(
@@ -181,6 +183,9 @@ async def _stream_response(
                 first_chunk_sent = True
                 ttft_ms = (time.monotonic() - start_time) * 1000
 
+                # Prometheus TTFT metric
+                prom_metrics.TTFT_SECONDS.labels(provider=provider, model=model).observe(ttft_ms / 1000.0)
+
                 yield f": X-Served-By: {served_by}\n"
                 if incident_id:
                     yield f": X-Incident-ID: {incident_id}\n"
@@ -217,6 +222,12 @@ async def _stream_response(
 
         traffic_tracker.record_request(provider, model)
 
+        # Prometheus: record stream duration and request total
+        total_s = time.monotonic() - start_time
+        status = "fallback" if served_by.startswith("fallback:") else "success"
+        prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status=status).inc()
+        prom_metrics.REQUEST_DURATION_SECONDS.labels(provider=provider, model=model, stream="true").observe(total_s)
+
     except (MockProviderError, asyncio.TimeoutError, Exception) as exc:
         # Mid-stream failure: emit terminal SSE error event
         elapsed_ms = (time.monotonic() - start_time) * 1000
@@ -235,6 +246,9 @@ async def _stream_response(
 
         if is_probe:
             circuit_breaker.report_probe_failure(provider, model, correlated_ids=[outage_id])
+
+        # Prometheus: record error
+        prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="error").inc()
 
         error_event = {
             "error": "stream_interrupted",
@@ -344,6 +358,7 @@ async def _prebuffer_stream_response(
     # Record TTFT
     if first_chunk_time is not None:
         ttft_ms = (first_chunk_time - start_time) * 1000
+        prom_metrics.TTFT_SECONDS.labels(provider=provider, model=model).observe(ttft_ms / 1000.0)
         spike_id = latency_detector.record_latency(provider, model, ttft_ms)
         if spike_id:
             incident_id = spike_id
@@ -353,6 +368,12 @@ async def _prebuffer_stream_response(
             circuit_breaker.open_circuit(provider, model, correlated_ids=correlated)
 
     traffic_tracker.record_request(provider, model)
+
+    # Prometheus: record prebuffer stream metrics
+    total_s = time.monotonic() - start_time
+    status = "fallback" if served_by.startswith("fallback:") else "success"
+    prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status=status).inc()
+    prom_metrics.REQUEST_DURATION_SECONDS.labels(provider=provider, model=model, stream="true").observe(total_s)
 
     # Toxic scan on buffered content
     if buffered_content:
@@ -524,6 +545,7 @@ async def _handle_stream_request(request: Request) -> Response:
         fallback_throttle.release()
 
     # All fallbacks exhausted
+    prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="error").inc()
     return JSONResponse(
         status_code=502,
         content={
@@ -927,6 +949,10 @@ async def _handle_request(request: Request) -> Response:
                     request_id,
                 )
 
+                # --- Prometheus metrics ---
+                prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="success").inc()
+                prom_metrics.REQUEST_DURATION_SECONDS.labels(provider=provider, model=model, stream="false").observe(elapsed_ms / 1000.0)
+
                 # --- Toxic output detection (post-response) ---
                 assert result is not None  # guaranteed on success path
                 toxic_ids, toxic_block = _scan_toxic_and_maybe_block(
@@ -974,6 +1000,10 @@ async def _handle_request(request: Request) -> Response:
                 elapsed_ms,
                 request_id,
             )
+
+            # --- Prometheus metrics ---
+            prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="success").inc()
+            prom_metrics.REQUEST_DURATION_SECONDS.labels(provider=provider, model=model, stream="false").observe(elapsed_ms / 1000.0)
 
             # --- Toxic output detection (post-response) ---
             assert result is not None  # guaranteed on success path
@@ -1024,6 +1054,8 @@ async def _handle_request(request: Request) -> Response:
             },
         )
 
+    prom_metrics.ACTIVE_REQUESTS.labels(path="fallback").set(fallback_throttle.active_requests)
+
     try:
         fb_result, fb_served_by, fb_incident_id, fb_all_ids, fb_attempted = await _try_fallback_models(
             fallback_models=settings.FALLBACK_MODELS,
@@ -1038,13 +1070,17 @@ async def _handle_request(request: Request) -> Response:
         )
     finally:
         fallback_throttle.release()
+        prom_metrics.ACTIVE_REQUESTS.labels(path="fallback").set(fallback_throttle.active_requests)
 
     all_incident_ids.extend(fb_all_ids)
 
     if fb_result is not None:
-        # --- Toxic output detection (post-response, fallback) ---
+        # --- Prometheus metrics (fallback success) ---
         fb_provider = _extract_provider(fb_served_by.replace("fallback:", ""))
         fb_model = fb_served_by.replace("fallback:", "")
+        prom_metrics.REQUEST_TOTAL.labels(provider=fb_provider, model=fb_model, status="fallback").inc()
+
+        # --- Toxic output detection (post-response, fallback) ---
         toxic_ids, toxic_block = _scan_toxic_and_maybe_block(
             fb_result, toxic_detector, fb_provider, fb_model,
             settings.BLOCK_ON_TOXIC, is_stream, settings.STREAMING_TOXIC_MODE,
@@ -1066,6 +1102,8 @@ async def _handle_request(request: Request) -> Response:
         return JSONResponse(content=fb_result, headers=resp_headers)
 
     # All fallbacks exhausted
+    prom_metrics.REQUEST_TOTAL.labels(provider=provider, model=model, status="error").inc()
+
     logger.error(
         "All providers failed — primary=%s fallbacks=%s request_id=%s",
         model,
@@ -1129,6 +1167,9 @@ async def chat_completions(request: Request) -> Response:
             headers={"X-Request-ID": request_id},
         )
 
+    prom_metrics.ACTIVE_REQUESTS.labels(path="primary").set(limiter.active_requests)
+    prom_metrics.QUEUED_REQUESTS.set(limiter.queued_requests)
+
     try:
         # Wrap in a task for client disconnect cancellation
         task = asyncio.current_task()
@@ -1178,3 +1219,5 @@ async def chat_completions(request: Request) -> Response:
                 pass
     finally:
         limiter.release()
+        prom_metrics.ACTIVE_REQUESTS.labels(path="primary").set(limiter.active_requests)
+        prom_metrics.QUEUED_REQUESTS.set(limiter.queued_requests)

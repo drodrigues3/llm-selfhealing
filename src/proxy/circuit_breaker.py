@@ -255,6 +255,11 @@ class CircuitBreakerManager:
             correlated_ids=correlated_ids,
         )
 
+        # Update Prometheus gauge
+        from proxy.metrics import record_circuit_state
+
+        record_circuit_state(provider, model, to_state.value)
+
         logger.warning(
             "Circuit state change — key=%s from=%s to=%s trigger=%s open_duration=%.0fs backoff=%d",
             key,

@@ -130,6 +130,12 @@ class IncidentStore:
 
         self._buffer.append(incident)
         self._check_rate_warning()
+
+        # Update Prometheus metric
+        from proxy.metrics import INCIDENT_TOTAL
+
+        INCIDENT_TOTAL.labels(type=incident_type.value, severity=severity.value).inc()
+
         return incident
 
     def _check_rate_warning(self) -> None:

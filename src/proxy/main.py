@@ -6,7 +6,7 @@ import logging
 
 import uvicorn
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from proxy.circuit_breaker import CircuitBreakerManager
 from proxy.concurrency import ConcurrencyLimiter, FallbackThrottle
@@ -137,6 +137,17 @@ def create_app() -> FastAPI:
     @app.post("/v1/chat/completions")
     async def post_chat_completions(request: Request) -> Response:
         return await chat_completions(request)
+
+    if settings.METRICS_ENABLED:
+
+        @app.get("/metrics")
+        async def metrics() -> Response:
+            from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+
+            return PlainTextResponse(
+                content=generate_latest().decode("utf-8"),
+                media_type=CONTENT_TYPE_LATEST,
+            )
 
     @app.get("/v1/incidents")
     async def get_incidents(

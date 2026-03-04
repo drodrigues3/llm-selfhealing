@@ -35,6 +35,8 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - `_stream_response()` is detection mode (real-time SSE); `_prebuffer_stream_response()` is prebuffer mode
 - `_start_stream()` dispatches between prebuffer and detection mode based on STREAMING_TOXIC_MODE
 - TTFT measured for streaming latency detection; X-Served-By/X-Incident-ID emitted as SSE comments after first chunk
+- Prometheus metrics defined in src/proxy/metrics.py; import as `import proxy.metrics as prom_metrics` in endpoint.py
+- Metrics are instrumented at: endpoint.py (request counters, duration, TTFT, active/queued), incident_store.py (incident counter), circuit_breaker.py (state gauge)
 ---
 
 ## 2026-03-03 - US-001
@@ -270,4 +272,21 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - Starlette/FastAPI caches request body after first `request.json()` call — safe to read twice
   - Streaming handler is separate from non-streaming to avoid complexity in the main request path
   - The streaming infrastructure was built proactively in earlier US iterations but never wired in — always check for unused code before implementing
+---
+
+## 2026-03-03 - US-016
+- Implemented Prometheus metrics endpoint at GET /metrics using prometheus_client library
+- Created src/proxy/metrics.py with all metric definitions: REQUEST_TOTAL (counter), REQUEST_DURATION_SECONDS (histogram), CIRCUIT_BREAKER_STATE (gauge), INCIDENT_TOTAL (counter), TTFT_SECONDS (histogram), ACTIVE_REQUESTS (gauge), QUEUED_REQUESTS (gauge)
+- Instrumented endpoint.py: request counters at all success/fallback/error paths (non-streaming and streaming), duration histograms, TTFT on streaming, active/queued gauges on concurrency acquire/release
+- Instrumented incident_store.py: INCIDENT_TOTAL counter incremented on every create_incident()
+- Instrumented circuit_breaker.py: CIRCUIT_BREAKER_STATE gauge updated on every state transition
+- METRICS_ENABLED env var (default true) gates whether /metrics endpoint is registered
+- /metrics endpoint is a standalone route — excluded from incident detection (not routed through chat_completions)
+- Files changed: src/proxy/metrics.py (new), src/proxy/endpoint.py, src/proxy/incident_store.py, src/proxy/circuit_breaker.py, src/proxy/main.py
+- **Learnings for future iterations:**
+  - prometheus_client generate_latest() returns bytes — decode to utf-8 for PlainTextResponse
+  - Use lazy imports (from proxy.metrics import X) in hot paths to avoid circular imports
+  - Circuit breaker state gauge uses numeric mapping: CLOSED=0, HALF_OPEN=1, OPEN=2
+  - Metrics labels must match the (provider, model) key pattern used by circuit breakers
+  - ACTIVE_REQUESTS uses path label (primary/fallback) to distinguish between the two concurrency paths
 ---
