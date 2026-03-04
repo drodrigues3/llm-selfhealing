@@ -122,3 +122,128 @@ Use regex-based pattern matching loaded from JSON configuration files (`patterns
 **Alternatives Considered:**
 1. **ML classifier (e.g., OpenAI Moderation API, Perspective API)** — Higher detection accuracy for nuanced content, can detect novel attacks and context-dependent toxicity. Rejected because it adds external API latency (50-200ms per request), creates a circular dependency (the proxy protecting LLM calls would itself depend on an LLM/ML service), and introduces a new failure mode. Suitable for Phase 2 as an optional enhancement layer.
 2. **Local ML model (e.g., HuggingFace toxicity classifier)** — Avoids external API dependency but requires model loading (500MB+ memory), GPU for acceptable latency, and adds significant complexity to deployment. The proxy's design as a lightweight sidecar makes heavy ML inference impractical. Could be offered as an opt-in detector in a future phase.
+
+---
+
+## ADR-006: Prometheus (prometheus_client) over OpenTelemetry for Phase 1 Metrics
+
+**Status:** Accepted
+
+**Context:**
+The proxy needs to expose operational metrics (request counts, latencies, circuit breaker states, concurrency levels) for Grafana dashboards and alerting. The metrics solution must integrate with existing Kubernetes monitoring stacks and add minimal overhead to the request path.
+
+**Decision:**
+Use the `prometheus_client` Python library to expose a `/metrics` endpoint in Prometheus text exposition format.
+
+**Consequences:**
+- *Positive:* Direct Prometheus exposition format — no collector, agent, or sidecar required between the proxy and Prometheus scraper.
+- *Positive:* Lightweight library (~200KB) with zero transitive dependencies; counters and gauges are lock-free atomic operations.
+- *Positive:* Ubiquitous in Kubernetes environments — most clusters already have Prometheus + Grafana, so adoption requires only a ServiceMonitor or scrape annotation.
+- *Positive:* Simple mental model — define metric, increment/observe in code, scrape via HTTP.
+- *Negative:* Pull-based model means metric resolution is limited by scrape interval (typically 15-30s); short-lived spikes may be missed.
+- *Negative:* No built-in distributed tracing or log correlation — Prometheus is metrics-only.
+- *Negative:* Migrating to OpenTelemetry later requires replacing all metric instrumentation calls.
+
+**Alternatives Considered:**
+1. **OpenTelemetry SDK (opentelemetry-api + opentelemetry-sdk)** — Industry-converging standard with metrics, traces, and logs in one SDK. Rejected for Phase 1 because the SDK is significantly heavier (~15MB installed), requires an OTel Collector sidecar for Prometheus export, and the tracing/logging features are not needed yet. The added operational complexity (collector configuration, OTLP protocol) outweighs benefits when we only need metrics. Suitable for Phase 2 when distributed tracing becomes a requirement.
+2. **StatsD (datadog/statsd)** — Push-based metrics with low-latency UDP emission. Rejected because it requires a StatsD aggregator daemon, adds a UDP dependency that can silently drop metrics under load, and is less common in Kubernetes-native monitoring stacks compared to Prometheus.
+
+---
+
+## ADR-007: SSE Streaming via FastAPI StreamingResponse
+
+**Status:** Accepted
+
+**Context:**
+Many LLM applications use streaming (`stream: true`) to reduce time-to-first-token (TTFT) and provide incremental output to users. The proxy must forward SSE streams transparently while still performing detection (latency, toxic output) and supporting fallback routing. The streaming implementation must handle mid-stream failures gracefully.
+
+**Decision:**
+Use FastAPI's `StreamingResponse` with `media_type='text/event-stream'` to forward SSE chunks from LiteLLM's async generator to the caller in real time.
+
+**Consequences:**
+- *Positive:* Native SSE support without additional libraries — `StreamingResponse` accepts an async generator and handles chunked transfer encoding.
+- *Positive:* TTFT measurement is straightforward — capture timestamp at first yielded chunk.
+- *Positive:* Two toxic detection modes (detection and prebuffer) give operators flexibility to choose between latency and safety.
+- *Positive:* Mid-stream failure emits a terminal SSE error event, allowing clients to detect and handle interruptions.
+- *Negative:* Once streaming begins, fallback is not possible — chunks already sent to the client cannot be retracted. Mid-stream failures result in partial responses.
+- *Negative:* `BLOCK_ON_TOXIC=true` is ineffective in detection mode since chunks are already flushed before toxic scanning runs.
+- *Negative:* Prebuffer mode negates the TTFT benefit of streaming by holding the entire response server-side before forwarding.
+
+**Alternatives Considered:**
+1. **WebSocket-based streaming** — Bidirectional communication would allow richer error handling and server-initiated cancellation. Rejected because the OpenAI API standard uses SSE, not WebSockets — changing the transport would break client compatibility. WebSockets also add connection management complexity (heartbeats, reconnection logic) for no benefit in a unidirectional streaming use case.
+2. **HTTP/2 server push** — Multiplexed streams over a single connection. Rejected because Python ASGI servers (uvicorn, hypercorn) have limited HTTP/2 support, most LLM client libraries expect HTTP/1.1 SSE, and the proxy sits behind a Kubernetes ingress that may downgrade to HTTP/1.1 anyway.
+
+---
+
+## ADR-008: Environment Variables for All Configuration
+
+**Status:** Accepted
+
+**Context:**
+The proxy has 30+ tuneable parameters covering timeouts, thresholds, feature flags, and provider configuration. These settings must be adjustable per deployment environment (dev, staging, production) without rebuilding the container image. The configuration approach must work naturally with Kubernetes ConfigMaps/Secrets and CI/CD pipelines.
+
+**Decision:**
+Use environment variables as the sole configuration mechanism, with `pydantic-settings` (`BaseSettings`) for typed validation, defaults, and startup-time error reporting.
+
+**Consequences:**
+- *Positive:* Native Kubernetes integration — env vars map directly to ConfigMap/Secret entries and pod spec `env:` blocks.
+- *Positive:* 12-factor app compliance — configuration is strictly separated from code.
+- *Positive:* `pydantic-settings` provides typed validation at startup, catching misconfigurations before the proxy accepts traffic.
+- *Positive:* `.env` file support via `python-dotenv` for local development without exporting variables.
+- *Positive:* No config file parsing, no YAML/TOML dependencies, no file mount requirements.
+- *Negative:* Complex data structures (e.g., FALLBACK_MODELS list) require string encoding conventions (comma-separated) that are less ergonomic than structured config files.
+- *Negative:* No config file inheritance or overlay — every environment must set all non-default values explicitly.
+- *Negative:* Large numbers of env vars can be hard to audit and document; the `.env.example` file must be kept in sync manually.
+
+**Alternatives Considered:**
+1. **YAML/TOML config file** — Structured format supports nested configuration, lists, and comments naturally. Rejected because it requires file mounts in Kubernetes (ConfigMap volume), adds a file-parsing dependency, and creates a second source of truth alongside env vars that many orchestrators already inject. The 30+ settings are flat key-value pairs that map cleanly to env vars.
+2. **CLI flags (argparse/click)** — Direct control over startup parameters with built-in help text. Rejected because CLI flags don't compose well with container orchestrators (Kubernetes `args:` is less ergonomic than `env:`), cannot be changed without restarting the pod, and duplicate the work already done by pydantic-settings validation.
+
+---
+
+## ADR-009: Fail-Safe Bypass via BYPASS_MODE and /v1/health bypass_url
+
+**Status:** Accepted
+
+**Context:**
+The proxy is an inline dependency for all LLM requests. If the proxy itself becomes degraded (bugs, resource exhaustion, misconfiguration), it must not become a single point of failure that blocks the entire application. Operators need a documented, tested escape hatch to route traffic directly to the LLM provider.
+
+**Decision:**
+Implement a fail-safe bypass mechanism with two components: `BYPASS_MODE=true` env var that makes the proxy immediately return HTTP 503 on all chat completion requests, and `PRIMARY_PROVIDER_DIRECT_URL` exposed in the `/v1/health` response as `bypass_url` for client-side failover.
+
+**Consequences:**
+- *Positive:* Simple, testable bypass — toggling one env var (or restarting with it set) immediately drains the proxy out of the request path.
+- *Positive:* Client-side failover pattern: applications can poll `/v1/health`, detect `bypass_mode: true` or persistent 503/504, and switch `base_url` to `bypass_url` without operator intervention.
+- *Positive:* The bypass URL is visible in health checks, making it easy to verify the failover target is configured.
+- *Negative:* Bypass mode is all-or-nothing — cannot selectively bypass for specific models or request types.
+- *Negative:* Client-side failover requires application code changes to implement the polling/switching logic; it is not transparent.
+- *Negative:* No automatic bypass — an operator or external system must set `BYPASS_MODE=true` or the application must implement health-check-based failover.
+
+**Alternatives Considered:**
+1. **Transparent TCP/HTTP proxy bypass (e.g., Envoy/nginx sidecar)** — An L4/L7 proxy in front of the LLM proxy could health-check it and failover transparently. Rejected because it adds another sidecar, increases deployment complexity, and creates a new failure mode (the bypass proxy itself). The simplicity of an env var toggle and documented client-side pattern is more appropriate for a Phase 1 sidecar.
+2. **Circuit breaker on the proxy itself (meta-breaker)** — The proxy could detect its own degradation (high error rate, high latency) and automatically enter bypass mode. Rejected because self-diagnosis is unreliable — the failure mode that degrades the proxy may also impair its ability to detect degradation. External health checking (Kubernetes probes, application-level polling) is more reliable for detecting proxy failures.
+
+---
+
+## ADR-010: Sidecar Per-Pod vs. Centralized Gateway Deployment
+
+**Status:** Accepted
+
+**Context:**
+The proxy can be deployed as a sidecar container alongside each application pod or as a centralized gateway serving multiple application instances. This decision affects state sharing (circuit breaker coordination), blast radius, scalability, and operational complexity.
+
+**Decision:**
+Design for sidecar per-pod deployment as the primary deployment model, with all state (circuit breakers, incident buffer, traffic counters) kept in-memory per process.
+
+**Consequences:**
+- *Positive:* Blast radius isolation — a misbehaving proxy affects only its co-located pod, not the entire fleet.
+- *Positive:* No shared state infrastructure — no Redis, no database, no consensus protocol for circuit breaker coordination.
+- *Positive:* Scales horizontally with the application — each pod gets its own proxy with independent resource allocation.
+- *Positive:* Simpler failure modes — the proxy's availability is tied to its pod's lifecycle, managed by Kubernetes.
+- *Negative:* Circuit breaker state is not shared across replicas — pod A may have an OPEN breaker for a provider while pod B still routes to it. This means the fleet's reaction to provider degradation is eventually consistent (each pod discovers the issue independently) rather than coordinated.
+- *Negative:* Incident data is fragmented across pods — operators must aggregate incidents from multiple pod logs or `/v1/incidents` endpoints to get a fleet-wide view.
+- *Negative:* Resource overhead — each pod runs a separate proxy process, consuming memory and CPU that a shared gateway would amortize.
+
+**Alternatives Considered:**
+1. **Centralized gateway (single deployment)** — One proxy instance (or replicated set) serving all application pods. Enables shared circuit breaker state, centralized incident storage, and fleet-wide traffic visibility. Rejected for Phase 1 because it introduces a single point of failure (the gateway), requires shared state infrastructure (Redis for circuit breakers), and adds network hop latency. The sidecar model's simplicity and isolation are preferred for initial deployment; gateway mode can be explored in Phase 2 with Redis-backed state sharing.
+2. **Sidecar with shared state (Redis/etcd)** — Sidecar deployment but with circuit breaker state synchronized via an external store. Rejected because it combines the worst of both models — per-pod resource overhead plus external dependency complexity. The eventual consistency of independent circuit breakers is acceptable for the sidecar use case; most provider degradation affects all pods similarly, so breakers converge quickly.
