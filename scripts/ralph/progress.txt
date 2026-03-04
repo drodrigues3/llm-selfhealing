@@ -43,6 +43,9 @@ Started: Tue Mar  3 06:05:25 -03 2026
 - Structured JSON logging: use `log_structured(logger, level, dict)` from proxy.logging_config for machine-parseable logs
 - log_structured stores data in record.structured attribute; for caplog assertions use getattr(r, "structured", {})
 - For test isolation, use Settings(_env_file=None, ...) — no type: ignore needed
+- MockConfig.model_filter targets errors/delays to specific models; /_mock/config and /_mock/reset-state are test-only endpoints (USE_MOCK_PROVIDER=true)
+- FALLBACK_MODELS env var must use JSON array format (e.g., '["mock/fallback"]') when set via os.environ for pydantic-settings v2
+- For ASGI integration tests, use `from proxy.main import create_app` + httpx.ASGITransport — avoid importlib.reload
 - JSONFormatter in logging_config.py handles both structured dicts (via record.structured attribute) and regular string messages
 - Request completion logs use _log_request_complete() in endpoint.py with event_type: 'request_complete'
 - Incident creation logs are emitted automatically by IncidentStore.create_incident() with event_type: 'incident_created'
@@ -394,4 +397,34 @@ Started: Tue Mar  3 06:05:25 -03 2026
   - Toxic patterns in toxic.json must match exactly — use actual patterns from the file (e.g., "kill yourself" not "I will kill you")
   - pydantic-settings Settings constructor accepts _env_file=None for test isolation without type: ignore comments
   - All tests use no network/filesystem dependencies — IncidentStore and detectors work in-memory
+---
+
+## 2026-03-04 - US-023
+- Demo test application already implemented in demo/app.py and demo/README.md
+- Added supporting infrastructure: /_mock/config and /_mock/reset-state test-only endpoints in main.py
+- Added model_filter support to MockConfig for targeting errors/delays to specific models (primary vs fallback)
+- Added JSON parsing error handling in endpoint.py _handle_request()
+- 5 scenarios: normal request, latency spike, outage+fallback, prompt injection, toxic output
+- Summary table printed after all scenarios with PASS/FAIL per scenario
+- Exit code 0 if all pass, non-zero if any fail
+- Files changed: demo/app.py (new), demo/README.md (new), src/proxy/mock_provider.py, src/proxy/main.py, src/proxy/endpoint.py
+- **Learnings for future iterations:**
+  - MockConfig.model_filter enables targeting errors/delays to specific models — set to "primary" to let fallback succeed
+  - /_mock/config and /_mock/reset-state are test-only endpoints, only registered when USE_MOCK_PROVIDER=true
+  - _reset_all_state clears circuit breakers, detectors, incidents, and mock config — call between scenarios for isolation
+  - Demo uses httpx.Client (sync) not AsyncClient — simpler for a sequential test script
+---
+
+## 2026-03-04 - US-024
+- Created tests/test_chaos.py with 3 chaos test scenarios using httpx.AsyncClient + ASGI transport
+- Scenario A — Delayed response: mock introduces 800ms delay exceeding 500ms cold-start threshold; 3 consecutive spikes open circuit; verifies CIRCUIT_STATE_CHANGE incident with correlated_ids referencing LATENCY_SPIKE incidents; confirms next request served by fallback
+- Scenario B — Dropped stream mid-response: mock sends 3 chunks then raises RuntimeError; verifies stream_interrupted SSE error event emitted, data: [DONE] terminates stream, OUTAGE incident created, no fallback attempted mid-stream
+- Scenario C — Partial payload corruption: mock returns RuntimeError simulating malformed JSON; both primary and fallback fail; verifies HTTP 502 (not 500) with all_providers_failed structured error body, OUTAGE incidents created with malformed/JSON error messages
+- All chaos tests complete in ~8.3s (well under 30s limit)
+- Files changed: tests/test_chaos.py
+- **Learnings for future iterations:**
+  - FALLBACK_MODELS env var must use JSON array format (e.g., '["mock/fallback"]') for pydantic-settings v2; comma-separated strings fail JSON pre-parsing
+  - Use `from proxy.main import create_app` directly instead of importlib.reload — avoids issues with module-level `app = create_app()` execution
+  - pytest-timeout not installed; asyncio_mode=auto means @pytest.mark.asyncio is optional but harmless
+  - httpx.ASGITransport(app=app) is the cleanest way to test FastAPI without network; no need for TestClient for async tests
 ---
